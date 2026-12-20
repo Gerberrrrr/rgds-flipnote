@@ -454,43 +454,40 @@ static void drawFlipButton(SDL_Renderer* ren, TTF_Font* font, SDL_Rect r, const 
     drawTextCentered(ren, font, label, r, txt);
 }
 
-// Cute tiny Flipnote-style frog mascot badge drawn purely with SDL rects (24x20)
-static void drawFrogIcon(SDL_Renderer* ren, int x, int y) {
-    SDL_Color frog{ 104, 212, 74, 255 };
-    SDL_Color dark{ 30, 62, 24, 255 };
-    SDL_Color white{ 250, 250, 250, 255 };
-    SDL_Color cheek{ 245, 118, 92, 255 };
+// Polandball mascot badge (24x24: red top, white bottom, bold black outline, white eyes)
+static void drawPolandballIcon(SDL_Renderer* ren, int x, int y) {
+    int cx = x + 12;
+    int cy = y + 12;
+    SDL_Color black{ 18, 18, 24, 255 };
+    SDL_Color red{ 220, 28, 36, 255 };
+    SDL_Color white{ 250, 250, 252, 255 };
 
-    SDL_Rect head{ x + 2, y + 6, 20, 13 };
-    SDL_Rect eyeL{ x + 3, y + 1, 7, 7 };
-    SDL_Rect eyeR{ x + 14, y + 1, 7, 7 };
-    SDL_SetRenderDrawColor(ren, frog.r, frog.g, frog.b, 255);
-    SDL_RenderFillRect(ren, &head);
-    SDL_RenderFillRect(ren, &eyeL);
-    SDL_RenderFillRect(ren, &eyeR);
+    for (int dy = -11; dy <= 11; ++dy) {
+        for (int dx = -11; dx <= 11; ++dx) {
+            int d2 = dx * dx + dy * dy;
+            if (d2 > 121) continue;
+            if (d2 > 81) {
+                SDL_SetRenderDrawColor(ren, black.r, black.g, black.b, 255);
+            } else if (dy < 0) {
+                SDL_SetRenderDrawColor(ren, red.r, red.g, red.b, 255);
+            } else {
+                SDL_SetRenderDrawColor(ren, white.r, white.g, white.b, 255);
+            }
+            SDL_RenderDrawPoint(ren, cx + dx, cy + dy);
+        }
+    }
 
-    SDL_Rect wL{ x + 5, y + 3, 4, 4 };
-    SDL_Rect wR{ x + 15, y + 3, 4, 4 };
-    SDL_SetRenderDrawColor(ren, white.r, white.g, white.b, 255);
-    SDL_RenderFillRect(ren, &wL);
-    SDL_RenderFillRect(ren, &wR);
-
-    SDL_Rect pL{ x + 6, y + 4, 2, 2 };
-    SDL_Rect pR{ x + 16, y + 4, 2, 2 };
-    SDL_SetRenderDrawColor(ren, dark.r, dark.g, dark.b, 255);
-    SDL_RenderFillRect(ren, &pL);
-    SDL_RenderFillRect(ren, &pR);
-
-    SDL_Rect cL{ x + 4, y + 11, 3, 2 };
-    SDL_Rect cR{ x + 17, y + 11, 3, 2 };
-    SDL_SetRenderDrawColor(ren, cheek.r, cheek.g, cheek.b, 255);
-    SDL_RenderFillRect(ren, &cL);
-    SDL_RenderFillRect(ren, &cR);
-
-    SDL_SetRenderDrawColor(ren, dark.r, dark.g, dark.b, 255);
-    SDL_RenderDrawLine(ren, x + 8, y + 14, x + 15, y + 14);
-    SDL_RenderDrawPoint(ren, x + 7, y + 13);
-    SDL_RenderDrawPoint(ren, x + 16, y + 13);
+    // Two expressive Polandball eyes (white with crisp black outline) in the red upper half
+    auto drawEye = [&](int ex, int ey) {
+        SDL_Rect outer{ ex - 3, ey - 3, 6, 6 };
+        SDL_SetRenderDrawColor(ren, black.r, black.g, black.b, 255);
+        SDL_RenderFillRect(ren, &outer);
+        SDL_Rect inner{ ex - 2, ey - 2, 4, 4 };
+        SDL_SetRenderDrawColor(ren, white.r, white.g, white.b, 255);
+        SDL_RenderFillRect(ren, &inner);
+    };
+    drawEye(cx - 4, cy - 3);
+    drawEye(cx + 4, cy - 3);
 }
 
 static void renderFrameToPixels(std::vector<uint32_t>& outBuf,
@@ -1319,7 +1316,7 @@ int main(int, char**) {
         SDL_SetRenderDrawColor(topRen, orange.r, orange.g, orange.b, 255);
         SDL_RenderDrawLine(topRen, 0, 39, UI_W, 39);
 
-        drawFrogIcon(topRen, 14, 10);
+        drawPolandballIcon(topRen, 12, 8);
         drawText(topRen, fontBig, "RGDS Flipnote", 46, 8, white);
 
         std::ostringstream sMode;
