@@ -21,9 +21,13 @@ A lightweight, native C++/SDL2 **Flipnote Studio–style paint & frame-by-frame 
   - **4 classic inks:** Black/White, Red, Blue, Green.
   - **4 brush sizes** (`1 / 3 / 7 / 13 px`) and **4 live dithering patterns:** Solid, 50% Checkerboard, 25% Dots, and Diagonal Stripes — all working with **Pen, Line, Rect, and Flood Fill**!
   - **24-step Undo / Redo** stack.
-- **Save, Gallery & BMP Export:**
+- **Save, Gallery & Multi-Format Export (`Exp`):**
   - Compact RLE-compressed `.flp` project format saved to `/data/store/apps/rgds-flipnote/projects/` with built-in **Load** gallery + top-screen preview.
-  - One-tap **BMP** export (`512×384`) straight to `/data/screenshots/`.
+  - Dedicated **`Exp`** menu exporting straight to `/data/screenshots/` in 4 formats (all dependency-free):
+    - **PNG Image (`512×384`)** — lossless 4-bit indexed PNG (~98 KB)
+    - **Animated GIF (`512×384`)** — looping GIF89a animation at your chosen FPS (`1..15 FPS`)
+    - **BMP Image (`512×384`)** — classic uncompressed bitmap
+    - **Sprite Sheet PNG** — all frames tiled in one PNG grid (`256×192` per frame)
   - Automatic draft save (`autosave.flp`) on exit so you never lose work.
 
 ---
@@ -53,7 +57,7 @@ A lightweight, native C++/SDL2 **Flipnote Studio–style paint & frame-by-frame 
 | **D-Pad (while Playing)** | Change playback speed (`1` – `15 FPS`) live |
 | **D-Pad Left / Right** | Previous / Next frame (Anim) or cycle color (Paint) |
 | **D-Pad Up / Down** | Increase / Decrease brush size (or scroll Gallery) |
-| **SELECT** | Save `.flp` project + Export `.bmp` screenshot |
+| **SELECT** | Save `.flp` project + Quick export `.png` |
 | **START** | Auto-save draft (`autosave.flp`) and exit |
 
 ---

@@ -338,14 +338,299 @@ static std::string makeTimestampString() {
     return std::string(buf);
 }
 
-static bool exportFrameBmp(const FrameData& fr, bool paperDark, std::string& outPath) {
-    std::string dir = SCREENSHOTS_DIR;
+static std::string resolveExportDir() {
     struct stat st{};
-    if (!(stat(SCREENSHOTS_DIR, &st) == 0 && S_ISDIR(st.st_mode))) {
-        ensureDir("exports");
-        dir = "exports";
+    if (stat(SCREENSHOTS_DIR, &st) == 0 && S_ISDIR(st.st_mode)) return SCREENSHOTS_DIR;
+    ensureDir("exports");
+    return "exports";
+}
+
+static uint32_t crc32Calc(const uint8_t* data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
     }
-    outPath = dir + "/flipnote_" + makeTimestampString() + ".bmp";
+    return crc ^ 0xFFFFFFFFu;
+}
+
+static void appendBE32(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back((uint8_t)((v >> 24) & 0xFF));
+    out.push_back((uint8_t)((v >> 16) & 0xFF));
+    out.push_back((uint8_t)((v >> 8) & 0xFF));
+    out.push_back((uint8_t)(v & 0xFF));
+}
+
+static void appendPngChunk(std::vector<uint8_t>& out, const char type[4], const std::vector<uint8_t>& payload) {
+    appendBE32(out, (uint32_t)payload.size());
+    size_t typePos = out.size();
+    out.insert(out.end(), type, type + 4);
+    out.insert(out.end(), payload.begin(), payload.end());
+    uint32_t crc = crc32Calc(out.data() + typePos, 4 + payload.size());
+    appendBE32(out, crc);
+}
+
+// Dependency-free lossless 4-bit indexed PNG writer (w must be even)
+static bool writeIndexedPng(const std::string& path, const std::vector<uint8_t>& idxPixels, int w, int h, bool paperDark) {
+    if (w <= 0 || h <= 0 || (w & 1) != 0 || (int)idxPixels.size() < w * h) return false;
+
+    std::vector<uint8_t> raw;
+    size_t rowBytes = 1 + (size_t)(w / 2);
+    raw.reserve((size_t)h * rowBytes);
+    for (int y = 0; y < h; ++y) {
+        raw.push_back(0x00); // filter type None
+        const uint8_t* row = idxPixels.data() + (size_t)y * (size_t)w;
+        for (int x = 0; x < w; x += 2) {
+            uint8_t p0 = row[x] & 0x0Fu;
+            uint8_t p1 = row[x + 1] & 0x0Fu;
+            raw.push_back((uint8_t)((p0 << 4) | p1));
+        }
+    }
+
+    // Wrap raw scanlines in RFC 1950 zlib stream with stored DEFLATE blocks
+    std::vector<uint8_t> zdata;
+    zdata.reserve(raw.size() + (raw.size() / 65535 + 2) * 5 + 6);
+    zdata.push_back(0x78);
+    zdata.push_back(0x01);
+    size_t offset = 0;
+    while (offset < raw.size()) {
+        size_t chunk = std::min((size_t)65535, raw.size() - offset);
+        bool isLast = (offset + chunk >= raw.size());
+        zdata.push_back(isLast ? 0x01 : 0x00);
+        uint16_t len = (uint16_t)chunk;
+        uint16_t nlen = (uint16_t)(~len);
+        zdata.push_back((uint8_t)(len & 0xFF));
+        zdata.push_back((uint8_t)((len >> 8) & 0xFF));
+        zdata.push_back((uint8_t)(nlen & 0xFF));
+        zdata.push_back((uint8_t)((nlen >> 8) & 0xFF));
+        zdata.insert(zdata.end(), raw.begin() + (std::ptrdiff_t)offset, raw.begin() + (std::ptrdiff_t)(offset + chunk));
+        offset += chunk;
+    }
+    uint32_t s1 = 1, s2 = 0;
+    for (uint8_t b : raw) {
+        s1 = (s1 + b) % 65521u;
+        s2 = (s2 + s1) % 65521u;
+    }
+    appendBE32(zdata, (s2 << 16) | s1);
+
+    std::vector<uint8_t> png;
+    png.reserve(zdata.size() + 128);
+    static const uint8_t sig[8] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+    png.insert(png.end(), sig, sig + 8);
+
+    std::vector<uint8_t> ihdr;
+    appendBE32(ihdr, (uint32_t)w);
+    appendBE32(ihdr, (uint32_t)h);
+    ihdr.push_back(4); // 4-bit indexed
+    ihdr.push_back(3); // color type: indexed
+    ihdr.push_back(0);
+    ihdr.push_back(0);
+    ihdr.push_back(0);
+    appendPngChunk(png, "IHDR", ihdr);
+
+    std::vector<uint8_t> plte;
+    for (uint8_t i = 0; i < 5; ++i) {
+        uint32_t c = paletteARGB(i, paperDark);
+        plte.push_back((uint8_t)((c >> 16) & 0xFF));
+        plte.push_back((uint8_t)((c >> 8) & 0xFF));
+        plte.push_back((uint8_t)(c & 0xFF));
+    }
+    appendPngChunk(png, "PLTE", plte);
+    appendPngChunk(png, "IDAT", zdata);
+    appendPngChunk(png, "IEND", {});
+
+    std::string tmpPath = path + ".tmp";
+    std::ofstream f(tmpPath, std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) return false;
+    f.write((const char*)png.data(), (std::streamsize)png.size());
+    f.flush();
+    bool ok = f.good();
+    f.close();
+    if (!ok) { std::remove(tmpPath.c_str()); return false; }
+    if (std::rename(tmpPath.c_str(), path.c_str()) != 0) { std::remove(tmpPath.c_str()); return false; }
+    return true;
+}
+
+static bool exportFramePng(const FrameData& fr, bool paperDark, std::string& outPath) {
+    outPath = resolveExportDir() + "/flipnote_" + makeTimestampString() + ".png";
+    const int w = CANVAS_W * 2, h = CANVAS_H * 2;
+    std::vector<uint8_t> pix((size_t)w * (size_t)h, 0);
+    for (int y = 0; y < CANVAS_H; ++y) {
+        for (int x = 0; x < CANVAS_W; ++x) {
+            uint8_t v = fr[y * CANVAS_W + x];
+            int dx = x * 2, dy = y * 2;
+            pix[dy * w + dx] = v;
+            pix[dy * w + dx + 1] = v;
+            pix[(dy + 1) * w + dx] = v;
+            pix[(dy + 1) * w + dx + 1] = v;
+        }
+    }
+    return writeIndexedPng(outPath, pix, w, h, paperDark);
+}
+
+static bool exportSpriteSheetPng(const Project& proj, std::string& outPath) {
+    outPath = resolveExportDir() + "/flipnote_sheet_" + makeTimestampString() + ".png";
+    int n = (int)proj.frames.size();
+    int cols = std::min(n, 5);
+    int rows = (n + cols - 1) / cols;
+    int w = cols * CANVAS_W;
+    int h = rows * CANVAS_H;
+    std::vector<uint8_t> pix((size_t)w * (size_t)h, 0);
+    for (int i = 0; i < n; ++i) {
+        int ox = (i % cols) * CANVAS_W;
+        int oy = (i / cols) * CANVAS_H;
+        const FrameData& fr = proj.frames[i];
+        for (int y = 0; y < CANVAS_H; ++y) {
+            std::memcpy(pix.data() + (size_t)(oy + y) * (size_t)w + (size_t)ox,
+                        fr.data() + (size_t)y * (size_t)CANVAS_W, CANVAS_W);
+        }
+    }
+    return writeIndexedPng(outPath, pix, w, h, proj.paperDark);
+}
+
+// Dependency-free animated GIF89a (LZW) encoder at 2x (512x384), looping infinitely at project FPS
+static bool exportAnimGif(const Project& proj, std::string& outPath) {
+    outPath = resolveExportDir() + "/flipnote_" + makeTimestampString() + ".gif";
+    const int w = CANVAS_W * 2, h = CANVAS_H * 2;
+    std::vector<uint8_t> out;
+    out.reserve(65536);
+
+    auto pushLE16 = [&](uint16_t v) {
+        out.push_back((uint8_t)(v & 0xFF));
+        out.push_back((uint8_t)((v >> 8) & 0xFF));
+    };
+
+    // GIF89a header + Logical Screen Descriptor (8-color global palette)
+    const char hdr[6] = { 'G', 'I', 'F', '8', '9', 'a' };
+    out.insert(out.end(), hdr, hdr + 6);
+    pushLE16((uint16_t)w);
+    pushLE16((uint16_t)h);
+    out.push_back(0xA2); // GCT flag=1, color res=2 (3-bit), sort=0, size=2 (8 colors)
+    out.push_back(0x00);
+    out.push_back(0x00);
+
+    for (uint8_t i = 0; i < 8; ++i) {
+        if (i < 5) {
+            uint32_t c = paletteARGB(i, proj.paperDark);
+            out.push_back((uint8_t)((c >> 16) & 0xFF));
+            out.push_back((uint8_t)((c >> 8) & 0xFF));
+            out.push_back((uint8_t)(c & 0xFF));
+        } else {
+            out.push_back(0); out.push_back(0); out.push_back(0);
+        }
+    }
+
+    // Netscape 2.0 Application Extension (loop forever)
+    static const uint8_t netscape[19] = {
+        0x21, 0xFF, 0x0B,
+        'N','E','T','S','C','A','P','E','2','.','0',
+        0x03, 0x01, 0x00, 0x00, 0x00
+    };
+    out.insert(out.end(), netscape, netscape + sizeof(netscape));
+
+    uint16_t delayCs = (uint16_t)std::max(1, (int)std::round(100.0 / (double)FPS_OPTIONS[proj.fpsIdx]));
+    std::vector<int> dict(4096 * 8, -1);
+
+    for (const FrameData& fr : proj.frames) {
+        // Graphic Control Extension
+        out.push_back(0x21);
+        out.push_back(0xF9);
+        out.push_back(0x04);
+        out.push_back(0x04); // disposal method 1
+        pushLE16(delayCs);
+        out.push_back(0x00);
+        out.push_back(0x00);
+
+        // Image Descriptor
+        out.push_back(0x2C);
+        pushLE16(0); pushLE16(0);
+        pushLE16((uint16_t)w); pushLE16((uint16_t)h);
+        out.push_back(0x00);
+
+        // LZW stream (minCodeSize = 3 -> clear=8, eoi=9)
+        const int minCodeSize = 3;
+        const int clearCode = 8;
+        const int eoiCode = 9;
+        out.push_back((uint8_t)minCodeSize);
+
+        uint32_t bitBuf = 0;
+        int bitCnt = 0;
+        std::vector<uint8_t> sub;
+        sub.reserve(255);
+        auto flushSub = [&]() {
+            if (!sub.empty()) {
+                out.push_back((uint8_t)sub.size());
+                out.insert(out.end(), sub.begin(), sub.end());
+                sub.clear();
+            }
+        };
+        auto emitCode = [&](int code, int bits) {
+            bitBuf |= ((uint32_t)code << bitCnt);
+            bitCnt += bits;
+            while (bitCnt >= 8) {
+                sub.push_back((uint8_t)(bitBuf & 0xFF));
+                bitBuf >>= 8;
+                bitCnt -= 8;
+                if (sub.size() == 255) flushSub();
+            }
+        };
+
+        std::fill(dict.begin(), dict.end(), -1);
+        int codeSize = 4;
+        int nextCode = 10;
+        emitCode(clearCode, codeSize);
+
+        int prefix = fr[0] & 7;
+        for (int y = 0; y < h; ++y) {
+            const uint8_t* srcRow = fr.data() + (size_t)(y / 2) * (size_t)CANVAS_W;
+            int startX = (y == 0) ? 1 : 0;
+            for (int x = startX; x < w; ++x) {
+                int k = srcRow[x / 2] & 7;
+                int nxt = dict[prefix * 8 + k];
+                if (nxt >= 0) {
+                    prefix = nxt;
+                } else {
+                    emitCode(prefix, codeSize);
+                    if (nextCode < 4096) {
+                        dict[prefix * 8 + k] = nextCode++;
+                        if (nextCode > (1 << codeSize) && codeSize < 12) {
+                            codeSize++;
+                        }
+                    } else {
+                        emitCode(clearCode, codeSize);
+                        std::fill(dict.begin(), dict.end(), -1);
+                        codeSize = 4;
+                        nextCode = 10;
+                    }
+                    prefix = k;
+                }
+            }
+        }
+        emitCode(prefix, codeSize);
+        emitCode(eoiCode, codeSize);
+        if (bitCnt > 0) sub.push_back((uint8_t)(bitBuf & 0xFF));
+        flushSub();
+        out.push_back(0x00); // block terminator
+    }
+
+    out.push_back(0x3B); // GIF trailer
+
+    std::string tmpPath = outPath + ".tmp";
+    std::ofstream f(tmpPath, std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) return false;
+    f.write((const char*)out.data(), (std::streamsize)out.size());
+    f.flush();
+    bool ok = f.good();
+    f.close();
+    if (!ok) { std::remove(tmpPath.c_str()); return false; }
+    if (std::rename(tmpPath.c_str(), outPath.c_str()) != 0) { std::remove(tmpPath.c_str()); return false; }
+    return true;
+}
+
+static bool exportFrameBmp(const FrameData& fr, bool paperDark, std::string& outPath) {
+    outPath = resolveExportDir() + "/flipnote_" + makeTimestampString() + ".bmp";
 
     SDL_Surface* surf = SDL_CreateRGBSurfaceWithFormat(0, CANVAS_W * 2, CANVAS_H * 2, 32, SDL_PIXELFORMAT_ARGB8888);
     if (!surf) return false;
@@ -596,8 +881,10 @@ int main(int, char**) {
     std::vector<UndoEntry> undoStack;
     std::vector<UndoEntry> redoStack;
 
-    // Load/Gallery overlay state
+    // Load/Gallery & Export modal states
     bool inGallery = false;
+    bool inExportMenu = false;
+    int exportSel = 0;
     std::vector<GalleryItem> galleryItems;
     int gallerySel = 0;
     int galleryScroll = 0;
@@ -664,11 +951,20 @@ int main(int, char**) {
 
     auto openGallery = [&]() {
         playing = false;
+        inExportMenu = false;
         galleryItems = scanProjects();
         gallerySel = 0;
         galleryScroll = 0;
         inGallery = true;
         refreshGalleryPreview();
+    };
+
+    auto openExportMenu = [&]() {
+        playing = false;
+        inGallery = false;
+        exportSel = proj.modeAnim && proj.frames.size() > 1 ? 1 : 0; // default to GIF for multi-frame anim, PNG otherwise
+        inExportMenu = true;
+        canvasDirty = true;
     };
 
     auto doSaveProject = [&]() {
@@ -684,13 +980,21 @@ int main(int, char**) {
         }
     };
 
-    auto doExportBmp = [&]() {
+    auto runExportFormat = [&](int fmtIdx) {
         std::string outPath;
-        if (exportFrameBmp(proj.frames[curFrame], proj.paperDark, outPath)) {
+        bool ok = false;
+        if (fmtIdx == 0) ok = exportFramePng(proj.frames[curFrame], proj.paperDark, outPath);
+        else if (fmtIdx == 1) ok = exportAnimGif(proj, outPath);
+        else if (fmtIdx == 2) ok = exportFrameBmp(proj.frames[curFrame], proj.paperDark, outPath);
+        else if (fmtIdx == 3) ok = exportSpriteSheetPng(proj, outPath);
+
+        inExportMenu = false;
+        canvasDirty = true;
+        if (ok) {
             size_t slash = outPath.rfind('/');
             setToast("Exported: " + (slash != std::string::npos ? outPath.substr(slash + 1) : outPath));
         } else {
-            setToast("BMP export failed!");
+            setToast("Export failed!");
         }
     };
 
@@ -706,7 +1010,7 @@ int main(int, char**) {
     const SDL_Rect btnNew{ 378, 6, 56, 34 };
     const SDL_Rect btnLoad{ 440, 6, 62, 34 };
     const SDL_Rect btnSave{ 508, 6, 60, 34 };
-    const SDL_Rect btnBmp{ 574, 6, 60, 34 };
+    const SDL_Rect btnExp{ 574, 6, 60, 34 };
 
     // Left rail: tools + undo/redo
     const SDL_Rect btnTools[5] = {
@@ -788,6 +1092,23 @@ int main(int, char**) {
 
     auto handlePointerDown = [&](int tx, int ty) {
         SDL_Point p{ tx, ty };
+
+        if (inExportMenu) {
+            if (SDL_PointInRect(&p, &btnGalBack)) {
+                inExportMenu = false;
+                canvasDirty = true;
+                return;
+            }
+            for (int i = 0; i < 4; ++i) {
+                SDL_Rect optR{ 24, 66 + i * 88, 592, 76 };
+                if (SDL_PointInRect(&p, &optR)) {
+                    exportSel = i;
+                    runExportFormat(i);
+                    return;
+                }
+            }
+            return;
+        }
 
         if (inGallery) {
             if (SDL_PointInRect(&p, &btnGalBack)) {
@@ -942,7 +1263,7 @@ int main(int, char**) {
         }
         if (SDL_PointInRect(&p, &btnLoad)) { openGallery(); return; }
         if (SDL_PointInRect(&p, &btnSave)) { doSaveProject(); return; }
-        if (SDL_PointInRect(&p, &btnBmp)) { doExportBmp(); return; }
+        if (SDL_PointInRect(&p, &btnExp)) { openExportMenu(); return; }
 
         // Left rail: tools & undo/redo
         for (int i = 0; i < 5; ++i) {
@@ -1082,7 +1403,7 @@ int main(int, char**) {
     };
 
     auto handlePointerMove = [&](int tx, int ty) {
-        if (!drawing || inGallery) return;
+        if (!drawing || inGallery || inExportMenu) return;
         int cx = 0, cy = 0;
         screenToCanvasClamped(tx, ty, cx, cy);
         if (tool == TOOL_PEN || tool == TOOL_ERASER) {
@@ -1132,19 +1453,22 @@ int main(int, char**) {
                         running = false;
                         break;
                     case SDL_CONTROLLER_BUTTON_B:
-                        if (inGallery) {
+                        if (inExportMenu) {
+                            inExportMenu = false;
+                            canvasDirty = true;
+                        } else if (inGallery) {
                             inGallery = false;
                             canvasDirty = true;
                         }
                         break;
                     case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:
-                        if (!inGallery) doUndo();
+                        if (!inGallery && !inExportMenu) doUndo();
                         break;
                     case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER:
-                        if (!inGallery) doRedo();
+                        if (!inGallery && !inExportMenu) doRedo();
                         break;
                     case SDL_CONTROLLER_BUTTON_Y:
-                        if (!inGallery) {
+                        if (!inGallery && !inExportMenu) {
                             if (tool == TOOL_ERASER) {
                                 tool = prevNonEraserTool;
                                 setToast(std::string("Tool: ") + TOOL_LABELS[(int)tool]);
@@ -1156,7 +1480,7 @@ int main(int, char**) {
                         }
                         break;
                     case SDL_CONTROLLER_BUTTON_X:
-                        if (!inGallery) {
+                        if (!inGallery && !inExportMenu) {
                             if (proj.modeAnim) {
                                 onionSkin = !onionSkin;
                                 setToast(onionSkin ? "Onion Skin: ON" : "Onion Skin: OFF");
@@ -1168,7 +1492,9 @@ int main(int, char**) {
                         }
                         break;
                     case SDL_CONTROLLER_BUTTON_A:
-                        if (inGallery) {
+                        if (inExportMenu) {
+                            runExportFormat(exportSel);
+                        } else if (inGallery) {
                             if (!galleryItems.empty()) {
                                 Project loaded;
                                 if (loadProjectFile(galleryItems[gallerySel].fullPath, loaded)) {
@@ -1189,35 +1515,37 @@ int main(int, char**) {
                         }
                         break;
                     case SDL_CONTROLLER_BUTTON_BACK:
-                        if (!inGallery) {
+                        if (!inGallery && !inExportMenu) {
                             doSaveProject();
-                            doExportBmp();
+                            runExportFormat(0); // quick PNG export
                         }
                         break;
                     case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
-                        if (!inGallery && proj.modeAnim && playing) {
+                        if (!inGallery && !inExportMenu && proj.modeAnim && playing) {
                             if (proj.fpsIdx > 0) proj.fpsIdx--;
                             setToast("Speed: " + std::to_string(FPS_OPTIONS[proj.fpsIdx]) + " FPS");
-                        } else if (!inGallery && proj.modeAnim) {
+                        } else if (!inGallery && !inExportMenu && proj.modeAnim) {
                             curFrame = (curFrame - 1 + (int)proj.frames.size()) % (int)proj.frames.size();
                             canvasDirty = true;
-                        } else if (!inGallery) {
+                        } else if (!inGallery && !inExportMenu) {
                             curInk = (uint8_t)((curInk + 2) % 4 + 1);
                         }
                         break;
                     case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
-                        if (!inGallery && proj.modeAnim && playing) {
+                        if (!inGallery && !inExportMenu && proj.modeAnim && playing) {
                             if (proj.fpsIdx < NUM_FPS - 1) proj.fpsIdx++;
                             setToast("Speed: " + std::to_string(FPS_OPTIONS[proj.fpsIdx]) + " FPS");
-                        } else if (!inGallery && proj.modeAnim) {
+                        } else if (!inGallery && !inExportMenu && proj.modeAnim) {
                             curFrame = (curFrame + 1) % (int)proj.frames.size();
                             canvasDirty = true;
-                        } else if (!inGallery) {
+                        } else if (!inGallery && !inExportMenu) {
                             curInk = (uint8_t)((curInk % 4) + 1);
                         }
                         break;
                     case SDL_CONTROLLER_BUTTON_DPAD_UP:
-                        if (inGallery) {
+                        if (inExportMenu) {
+                            exportSel = (exportSel + 3) % 4;
+                        } else if (inGallery) {
                             gallerySel--;
                             refreshGalleryPreview();
                         } else if (proj.modeAnim && playing) {
@@ -1228,7 +1556,9 @@ int main(int, char**) {
                         }
                         break;
                     case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
-                        if (inGallery) {
+                        if (inExportMenu) {
+                            exportSel = (exportSel + 1) % 4;
+                        } else if (inGallery) {
                             gallerySel++;
                             refreshGalleryPreview();
                         } else if (proj.modeAnim && playing) {
@@ -1320,7 +1650,9 @@ int main(int, char**) {
         drawText(topRen, fontBig, "RGDS Flipnote", 46, 8, white);
 
         std::ostringstream sMode;
-        if (inGallery) {
+        if (inExportMenu) {
+            sMode << "EXPORT FORMAT";
+        } else if (inGallery) {
             sMode << "GALLERY PREVIEW";
         } else if (proj.modeAnim) {
             sMode << (playing ? "PLAY " : "ANIM ")
@@ -1368,7 +1700,49 @@ int main(int, char**) {
             SDL_SetRenderDrawColor(botRen, 28, 26, 34, 255);
             SDL_RenderClear(botRen);
 
-            if (inGallery) {
+            if (inExportMenu) {
+                drawFlipButton(botRen, fontMed, btnGalBack, "Back", false);
+                drawText(botRen, fontBig, "Export Format", 124, 17, white);
+
+                const char* expTitles[4] = {
+                    "PNG Image  (512x384)",
+                    "Animated GIF  (512x384)",
+                    "BMP Image  (512x384)",
+                    "Sprite Sheet PNG  (256x192 / frame)"
+                };
+                std::string expDescs[4] = {
+                    "Current frame - lossless compact PNG (~98 KB)",
+                    "All " + std::to_string(proj.frames.size()) +
+                        (proj.frames.size() == 1 ? " frame" : " frames") +
+                        " looping at " + std::to_string(FPS_OPTIONS[proj.fpsIdx]) + " FPS",
+                    "Current frame - classic uncompressed 32-bit BMP",
+                    "All " + std::to_string(proj.frames.size()) +
+                        (proj.frames.size() == 1 ? " frame" : " frames") +
+                        " tiled in one PNG grid"
+                };
+                SDL_Color expCols[4] = {
+                    green,
+                    orange,
+                    SDL_Color{ 90, 175, 250, 255 },
+                    SDL_Color{ 185, 130, 255, 255 }
+                };
+
+                for (int i = 0; i < 4; ++i) {
+                    SDL_Rect optR{ 24, 66 + i * 88, 592, 76 };
+                    bool isSel = (i == exportSel);
+                    SDL_SetRenderDrawColor(botRen, isSel ? 54 : 38, isSel ? 50 : 38, isSel ? 64 : 48, 255);
+                    SDL_RenderFillRect(botRen, &optR);
+                    SDL_Rect stripe{ optR.x, optR.y, 6, optR.h };
+                    SDL_SetRenderDrawColor(botRen, expCols[i].r, expCols[i].g, expCols[i].b, 255);
+                    SDL_RenderFillRect(botRen, &stripe);
+                    SDL_SetRenderDrawColor(botRen, isSel ? white.r : expCols[i].r, isSel ? white.g : expCols[i].g, isSel ? white.b : expCols[i].b, 255);
+                    SDL_RenderDrawRect(botRen, &optR);
+
+                    drawText(botRen, fontBig, expTitles[i], optR.x + 20, optR.y + 12, expCols[i]);
+                    drawText(botRen, fontSmall, expDescs[i], optR.x + 20, optR.y + 44, isSel ? white : gray);
+                }
+                drawText(botRen, fontSmall, "Saved to /data/screenshots/   |   Tap or A: Export   |   B: Back", 24, 444, gray);
+            } else if (inGallery) {
                 drawFlipButton(botRen, fontMed, btnGalBack, "Back", false);
                 drawFlipButton(botRen, fontMed, btnGalOpen, "Open", !galleryItems.empty(), !galleryItems.empty(), green);
                 drawFlipButton(botRen, fontMed, btnGalDel, "Delete", false, !galleryItems.empty());
@@ -1410,7 +1784,7 @@ int main(int, char**) {
                 drawFlipButton(botRen, fontSmall, btnNew, "New", false);
                 drawFlipButton(botRen, fontSmall, btnLoad, "Load", false);
                 drawFlipButton(botRen, fontSmall, btnSave, "Save", false);
-                drawFlipButton(botRen, fontSmall, btnBmp, "BMP", false);
+                drawFlipButton(botRen, fontSmall, btnExp, "Exp", inExportMenu);
 
                 // Left rail: Tools & Undo/Redo
                 for (int i = 0; i < 5; ++i) {
