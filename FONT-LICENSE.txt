@@ -1,0 +1,5 @@
+Adwaita Mono Bold (bundled as font.ttf in RGDS Flipnote releases)
+Copyright 2015-2026, Renzhi Li (aka. Belleve Invis, belleve@typeof.net).
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1.
+Full license text: https://openfontlicense.org/

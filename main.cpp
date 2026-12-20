@@ -1,0 +1,1536 @@
+#include <SDL.h>
+#include <SDL_ttf.h>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <dirent.h>
+#include <fstream>
+#include <iomanip>
+#include <queue>
+#include <sstream>
+#include <string>
+#include <sys/stat.h>
+#include <vector>
+
+static const int UI_W = 640;
+static const int UI_H = 480;
+static const int CANVAS_W = 256;
+static const int CANVAS_H = 192;
+static const int CANVAS_PIXELS = CANVAS_W * CANVAS_H;
+static const int MAX_FRAMES = 99;
+static const int MAX_UNDO = 24;
+
+static const char* PROJECTS_DIR = "projects";
+static const char* AUTOSAVE_PATH = "projects/autosave.flp";
+static const char* SCREENSHOTS_DIR = "/data/screenshots";
+
+// Indexed pixel values inside a Frame:
+// 0 = paper (white or black depending on paperDark)
+// 1 = primary ink (black on white paper, white on black paper)
+// 2 = Flipnote red
+// 3 = Flipnote blue
+// 4 = Flipnote green
+using FrameData = std::array<uint8_t, CANVAS_PIXELS>;
+
+enum ToolType {
+    TOOL_PEN = 0,
+    TOOL_ERASER = 1,
+    TOOL_FILL = 2,
+    TOOL_LINE = 3,
+    TOOL_RECT = 4
+};
+
+enum PatternType {
+    PAT_SOLID = 0,
+    PAT_CHECK = 1,  // 50% checkerboard
+    PAT_DOTS = 2,   // 25% stipple
+    PAT_STRIPE = 3  // diagonal hatch
+};
+
+static const int BRUSH_RADII[4] = { 0, 1, 3, 6 }; // 1px, 3px, 7px, 13px
+static const int NUM_FPS = 7;
+static const int FPS_OPTIONS[NUM_FPS] = { 1, 2, 4, 6, 8, 12, 15 };
+
+static uint32_t paletteARGB(uint8_t idx, bool paperDark) {
+    if (!paperDark) {
+        switch (idx) {
+            case 0: return 0xFFF7F5EEu; // warm Flipnote paper
+            case 1: return 0xFF16161Cu; // crisp black ink
+            case 2: return 0xFFE8242Cu; // Flipnote red
+            case 3: return 0xFF1E57F0u; // Flipnote blue
+            case 4: return 0xFF18A849u; // Flipnote green
+            default: return 0xFFF7F5EEu;
+        }
+    } else {
+        switch (idx) {
+            case 0: return 0xFF16161Cu; // black paper
+            case 1: return 0xFFF7F5EEu; // white ink
+            case 2: return 0xFFFF3D45u; // bright Flipnote red
+            case 3: return 0xFF427BFFu; // bright Flipnote blue
+            case 4: return 0xFF2ED468u; // bright Flipnote green
+            default: return 0xFF16161Cu;
+        }
+    }
+}
+
+static SDL_Color argbToColor(uint32_t c) {
+    return SDL_Color{
+        (Uint8)((c >> 16) & 0xFF),
+        (Uint8)((c >> 8) & 0xFF),
+        (Uint8)(c & 0xFF),
+        (Uint8)((c >> 24) & 0xFF)
+    };
+}
+
+static uint32_t blendARGB(uint32_t bg, uint32_t fg, int alpha255) {
+    int br = (bg >> 16) & 0xFF, bgc = (bg >> 8) & 0xFF, bb = bg & 0xFF;
+    int fr = (fg >> 16) & 0xFF, fgc = (fg >> 8) & 0xFF, fb = fg & 0xFF;
+    int inv = 255 - alpha255;
+    int r = (br * inv + fr * alpha255) / 255;
+    int g = (bgc * inv + fgc * alpha255) / 255;
+    int b = (bb * inv + fb * alpha255) / 255;
+    return 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+
+static bool patternMatches(int x, int y, PatternType pat) {
+    switch (pat) {
+        case PAT_SOLID:  return true;
+        case PAT_CHECK:  return ((x + y) & 1) == 0;
+        case PAT_DOTS:   return ((x & 1) == 0) && ((y & 1) == 0);
+        case PAT_STRIPE: return ((x + y) % 3) == 0;
+    }
+    return true;
+}
+
+static void putCanvasPixel(FrameData& f, int x, int y, uint8_t ink, PatternType pat, bool erase) {
+    if (x < 0 || x >= CANVAS_W || y < 0 || y >= CANVAS_H) return;
+    if (erase) {
+        f[y * CANVAS_W + x] = 0;
+    } else if (patternMatches(x, y, pat)) {
+        f[y * CANVAS_W + x] = ink;
+    }
+}
+
+static void drawBrushDisc(FrameData& f, int cx, int cy, int radius, uint8_t ink, PatternType pat, bool erase) {
+    if (radius <= 0) {
+        putCanvasPixel(f, cx, cy, ink, pat, erase);
+        return;
+    }
+    int r2 = radius * radius;
+    for (int dy = -radius; dy <= radius; ++dy) {
+        for (int dx = -radius; dx <= radius; ++dx) {
+            if (dx * dx + dy * dy <= r2) {
+                putCanvasPixel(f, cx + dx, cy + dy, ink, pat, erase);
+            }
+        }
+    }
+}
+
+static void drawBrushLine(FrameData& f, int x0, int y0, int x1, int y1, int radius, uint8_t ink, PatternType pat, bool erase) {
+    int dx = std::abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+    int dy = -std::abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+    int err = dx + dy;
+    while (true) {
+        drawBrushDisc(f, x0, y0, radius, ink, pat, erase);
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+
+static void drawRectShape(FrameData& f, int x0, int y0, int x1, int y1, int radius, uint8_t ink, PatternType pat) {
+    int minX = std::min(x0, x1), maxX = std::max(x0, x1);
+    int minY = std::min(y0, y1), maxY = std::max(y0, y1);
+    drawBrushLine(f, minX, minY, maxX, minY, radius, ink, pat, false);
+    drawBrushLine(f, maxX, minY, maxX, maxY, radius, ink, pat, false);
+    drawBrushLine(f, maxX, maxY, minX, maxY, radius, ink, pat, false);
+    drawBrushLine(f, minX, maxY, minX, minY, radius, ink, pat, false);
+}
+
+static void floodFill(FrameData& f, int sx, int sy, uint8_t ink, PatternType pat) {
+    if (sx < 0 || sx >= CANVAS_W || sy < 0 || sy >= CANVAS_H) return;
+    uint8_t target = f[sy * CANVAS_W + sx];
+    if (pat == PAT_SOLID && target == ink) return;
+
+    std::vector<uint8_t> visited(CANVAS_PIXELS, 0);
+    std::queue<int> q;
+    int startIdx = sy * CANVAS_W + sx;
+    visited[startIdx] = 1;
+    q.push(startIdx);
+
+    while (!q.empty()) {
+        int idx = q.front();
+        q.pop();
+        int x = idx % CANVAS_W;
+        int y = idx / CANVAS_W;
+        if (patternMatches(x, y, pat)) {
+            f[idx] = ink;
+        }
+        const int nx[4] = { x - 1, x + 1, x, x };
+        const int ny[4] = { y, y, y - 1, y + 1 };
+        for (int k = 0; k < 4; ++k) {
+            int xx = nx[k], yy = ny[k];
+            if (xx < 0 || xx >= CANVAS_W || yy < 0 || yy >= CANVAS_H) continue;
+            int nIdx = yy * CANVAS_W + xx;
+            if (!visited[nIdx] && f[nIdx] == target) {
+                visited[nIdx] = 1;
+                q.push(nIdx);
+            }
+        }
+    }
+}
+
+static void flipHorizontal(FrameData& f) {
+    for (int y = 0; y < CANVAS_H; ++y) {
+        for (int x = 0; x < CANVAS_W / 2; ++x) {
+            std::swap(f[y * CANVAS_W + x], f[y * CANVAS_W + (CANVAS_W - 1 - x)]);
+        }
+    }
+}
+
+static void flipVertical(FrameData& f) {
+    for (int y = 0; y < CANVAS_H / 2; ++y) {
+        int opp = CANVAS_H - 1 - y;
+        for (int x = 0; x < CANVAS_W; ++x) {
+            std::swap(f[y * CANVAS_W + x], f[opp * CANVAS_W + x]);
+        }
+    }
+}
+
+struct Project {
+    bool paperDark = false;
+    bool modeAnim = false;
+    int fpsIdx = 4; // 8 FPS default (index into {1,2,4,6,8,12,15})
+    std::vector<FrameData> frames;
+
+    Project() {
+        FrameData blank{};
+        blank.fill(0);
+        frames.push_back(blank);
+    }
+};
+
+static bool ensureDir(const char* path) {
+    struct stat st{};
+    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) return true;
+    return mkdir(path, 0755) == 0;
+}
+
+static bool saveProjectFile(const std::string& path, const Project& proj) {
+    ensureDir(PROJECTS_DIR);
+    std::string tmpPath = path + ".tmp";
+    std::ofstream f(tmpPath, std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) return false;
+
+    const char magic[4] = { 'F', 'L', 'P', 'N' };
+    f.write(magic, 4);
+    uint8_t hdr[4] = {
+        1,
+        (uint8_t)(proj.paperDark ? 1 : 0),
+        (uint8_t)std::clamp(proj.fpsIdx, 0, NUM_FPS - 1),
+        (uint8_t)(proj.modeAnim ? 1 : 0)
+    };
+    f.write((const char*)hdr, 4);
+    uint16_t dims[3] = {
+        (uint16_t)std::min((size_t)MAX_FRAMES, proj.frames.size()),
+        (uint16_t)CANVAS_W,
+        (uint16_t)CANVAS_H
+    };
+    f.write((const char*)dims, sizeof(dims));
+
+    // Simple RLE encoding per frame: [count (1..255), value]
+    std::vector<uint8_t> rle;
+    rle.reserve(4096);
+    for (size_t fi = 0; fi < dims[0]; ++fi) {
+        rle.clear();
+        const FrameData& fr = proj.frames[fi];
+        int i = 0;
+        while (i < CANVAS_PIXELS) {
+            uint8_t v = fr[i];
+            int run = 1;
+            while (i + run < CANVAS_PIXELS && fr[i + run] == v && run < 255) run++;
+            rle.push_back((uint8_t)run);
+            rle.push_back(v);
+            i += run;
+        }
+        uint32_t len = (uint32_t)rle.size();
+        f.write((const char*)&len, sizeof(len));
+        f.write((const char*)rle.data(), (std::streamsize)len);
+    }
+    f.flush();
+    bool ok = f.good();
+    f.close();
+    if (!ok) {
+        std::remove(tmpPath.c_str());
+        return false;
+    }
+    if (std::rename(tmpPath.c_str(), path.c_str()) != 0) {
+        std::remove(tmpPath.c_str());
+        return false;
+    }
+    return true;
+}
+
+static bool loadProjectFile(const std::string& path, Project& out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f.is_open()) return false;
+
+    char magic[4] = {};
+    f.read(magic, 4);
+    if (!f.good() || std::memcmp(magic, "FLPN", 4) != 0) return false;
+
+    uint8_t hdr[4] = {};
+    f.read((char*)hdr, 4);
+    if (!f.good() || hdr[0] != 1) return false;
+
+    uint16_t dims[3] = {};
+    f.read((char*)dims, sizeof(dims));
+    if (!f.good() || dims[0] == 0 || dims[0] > MAX_FRAMES || dims[1] != CANVAS_W || dims[2] != CANVAS_H) {
+        return false;
+    }
+
+    Project p;
+    p.paperDark = (hdr[1] != 0);
+    p.fpsIdx = std::clamp((int)hdr[2], 0, NUM_FPS - 1);
+    p.modeAnim = (hdr[3] != 0);
+    p.frames.clear();
+
+    for (uint16_t fi = 0; fi < dims[0]; ++fi) {
+        uint32_t len = 0;
+        f.read((char*)&len, sizeof(len));
+        if (!f.good() || len == 0 || len > (uint32_t)(CANVAS_PIXELS * 2 + 16) || (len & 1u) != 0) {
+            return false;
+        }
+        std::vector<uint8_t> rle(len);
+        f.read((char*)rle.data(), (std::streamsize)len);
+        if (!f.good()) return false;
+
+        FrameData fr{};
+        fr.fill(0);
+        int pos = 0;
+        for (uint32_t j = 0; j + 1 < len && pos < CANVAS_PIXELS; j += 2) {
+            uint8_t cnt = rle[j];
+            uint8_t val = rle[j + 1];
+            if (val > 4) val = 0;
+            for (int c = 0; c < cnt && pos < CANVAS_PIXELS; ++c) {
+                fr[pos++] = val;
+            }
+        }
+        p.frames.push_back(fr);
+    }
+    if (p.frames.empty()) return false;
+    out = std::move(p);
+    return true;
+}
+
+static std::string makeTimestampString() {
+    std::time_t now = std::time(nullptr);
+    std::tm tmBuf{};
+    localtime_r(&now, &tmBuf);
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y%m%d_%H%M%S", &tmBuf);
+    return std::string(buf);
+}
+
+static bool exportFrameBmp(const FrameData& fr, bool paperDark, std::string& outPath) {
+    std::string dir = SCREENSHOTS_DIR;
+    struct stat st{};
+    if (!(stat(SCREENSHOTS_DIR, &st) == 0 && S_ISDIR(st.st_mode))) {
+        ensureDir("exports");
+        dir = "exports";
+    }
+    outPath = dir + "/flipnote_" + makeTimestampString() + ".bmp";
+
+    SDL_Surface* surf = SDL_CreateRGBSurfaceWithFormat(0, CANVAS_W * 2, CANVAS_H * 2, 32, SDL_PIXELFORMAT_ARGB8888);
+    if (!surf) return false;
+    uint32_t* pix = (uint32_t*)surf->pixels;
+    int pitchPx = surf->pitch / 4;
+    for (int y = 0; y < CANVAS_H; ++y) {
+        for (int x = 0; x < CANVAS_W; ++x) {
+            uint32_t c = paletteARGB(fr[y * CANVAS_W + x], paperDark);
+            int dx = x * 2, dy = y * 2;
+            pix[dy * pitchPx + dx] = c;
+            pix[dy * pitchPx + dx + 1] = c;
+            pix[(dy + 1) * pitchPx + dx] = c;
+            pix[(dy + 1) * pitchPx + dx + 1] = c;
+        }
+    }
+    int rc = SDL_SaveBMP(surf, outPath.c_str());
+    SDL_FreeSurface(surf);
+    return rc == 0;
+}
+
+struct GalleryItem {
+    std::string filename;
+    std::string fullPath;
+    time_t mtime = 0;
+    int frameCount = 1;
+    bool modeAnim = false;
+};
+
+static std::vector<GalleryItem> scanProjects() {
+    std::vector<GalleryItem> items;
+    ensureDir(PROJECTS_DIR);
+    DIR* d = opendir(PROJECTS_DIR);
+    if (!d) return items;
+    while (struct dirent* ent = readdir(d)) {
+        std::string name(ent->d_name);
+        if (name.size() < 5 || name.substr(name.size() - 4) != ".flp") continue;
+        std::string full = std::string(PROJECTS_DIR) + "/" + name;
+        struct stat st{};
+        if (stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        GalleryItem gi;
+        gi.filename = name;
+        gi.fullPath = full;
+        gi.mtime = st.st_mtime;
+        std::ifstream f(full, std::ios::binary);
+        if (f.is_open()) {
+            char magic[4] = {};
+            uint8_t hdr[4] = {};
+            uint16_t dims[3] = {};
+            f.read(magic, 4);
+            f.read((char*)hdr, 4);
+            f.read((char*)dims, sizeof(dims));
+            if (f.good() && std::memcmp(magic, "FLPN", 4) == 0 && hdr[0] == 1) {
+                gi.modeAnim = (hdr[3] != 0);
+                gi.frameCount = dims[0];
+                items.push_back(gi);
+            }
+        }
+    }
+    closedir(d);
+    std::sort(items.begin(), items.end(), [](const GalleryItem& a, const GalleryItem& b) {
+        return a.mtime > b.mtime;
+    });
+    return items;
+}
+
+static void drawText(SDL_Renderer* ren, TTF_Font* font, const std::string& text, int x, int y, SDL_Color col) {
+    if (!font || text.empty()) return;
+    SDL_Surface* surf = TTF_RenderUTF8_Blended(font, text.c_str(), col);
+    if (!surf) return;
+    SDL_Texture* tex = SDL_CreateTextureFromSurface(ren, surf);
+    SDL_Rect dst{ x, y, surf->w, surf->h };
+    SDL_RenderCopy(ren, tex, nullptr, &dst);
+    SDL_DestroyTexture(tex);
+    SDL_FreeSurface(surf);
+}
+
+static void drawTextCentered(SDL_Renderer* ren, TTF_Font* font, const std::string& text, SDL_Rect r, SDL_Color col) {
+    if (!font || text.empty()) return;
+    int tw = 0, th = 0;
+    TTF_SizeUTF8(font, text.c_str(), &tw, &th);
+    drawText(ren, font, text, r.x + (r.w - tw) / 2, r.y + (r.h - th) / 2, col);
+}
+
+static void drawFlipButton(SDL_Renderer* ren, TTF_Font* font, SDL_Rect r, const std::string& label,
+                           bool active, bool enabled = true, SDL_Color activeBg = {242, 106, 33, 255}) {
+    if (!enabled) {
+        SDL_SetRenderDrawColor(ren, 34, 34, 42, 255);
+    } else if (active) {
+        SDL_SetRenderDrawColor(ren, activeBg.r, activeBg.g, activeBg.b, 255);
+    } else {
+        SDL_SetRenderDrawColor(ren, 48, 48, 60, 255);
+    }
+    SDL_RenderFillRect(ren, &r);
+
+    if (!enabled) {
+        SDL_SetRenderDrawColor(ren, 55, 55, 65, 255);
+    } else if (active) {
+        SDL_SetRenderDrawColor(ren, 255, 232, 195, 255);
+    } else {
+        SDL_SetRenderDrawColor(ren, 92, 92, 112, 255);
+    }
+    SDL_RenderDrawRect(ren, &r);
+
+    SDL_Color txt = !enabled ? SDL_Color{100, 100, 115, 255}
+                             : (active ? SDL_Color{255, 255, 255, 255} : SDL_Color{230, 230, 240, 255});
+    drawTextCentered(ren, font, label, r, txt);
+}
+
+// Cute tiny Flipnote-style frog mascot badge drawn purely with SDL rects (24x20)
+static void drawFrogIcon(SDL_Renderer* ren, int x, int y) {
+    SDL_Color frog{ 104, 212, 74, 255 };
+    SDL_Color dark{ 30, 62, 24, 255 };
+    SDL_Color white{ 250, 250, 250, 255 };
+    SDL_Color cheek{ 245, 118, 92, 255 };
+
+    SDL_Rect head{ x + 2, y + 6, 20, 13 };
+    SDL_Rect eyeL{ x + 3, y + 1, 7, 7 };
+    SDL_Rect eyeR{ x + 14, y + 1, 7, 7 };
+    SDL_SetRenderDrawColor(ren, frog.r, frog.g, frog.b, 255);
+    SDL_RenderFillRect(ren, &head);
+    SDL_RenderFillRect(ren, &eyeL);
+    SDL_RenderFillRect(ren, &eyeR);
+
+    SDL_Rect wL{ x + 5, y + 3, 4, 4 };
+    SDL_Rect wR{ x + 15, y + 3, 4, 4 };
+    SDL_SetRenderDrawColor(ren, white.r, white.g, white.b, 255);
+    SDL_RenderFillRect(ren, &wL);
+    SDL_RenderFillRect(ren, &wR);
+
+    SDL_Rect pL{ x + 6, y + 4, 2, 2 };
+    SDL_Rect pR{ x + 16, y + 4, 2, 2 };
+    SDL_SetRenderDrawColor(ren, dark.r, dark.g, dark.b, 255);
+    SDL_RenderFillRect(ren, &pL);
+    SDL_RenderFillRect(ren, &pR);
+
+    SDL_Rect cL{ x + 4, y + 11, 3, 2 };
+    SDL_Rect cR{ x + 17, y + 11, 3, 2 };
+    SDL_SetRenderDrawColor(ren, cheek.r, cheek.g, cheek.b, 255);
+    SDL_RenderFillRect(ren, &cL);
+    SDL_RenderFillRect(ren, &cR);
+
+    SDL_SetRenderDrawColor(ren, dark.r, dark.g, dark.b, 255);
+    SDL_RenderDrawLine(ren, x + 8, y + 14, x + 15, y + 14);
+    SDL_RenderDrawPoint(ren, x + 7, y + 13);
+    SDL_RenderDrawPoint(ren, x + 16, y + 13);
+}
+
+static void renderFrameToPixels(std::vector<uint32_t>& outBuf,
+                                const FrameData& frame,
+                                const FrameData* onionPrev,
+                                bool paperDark,
+                                bool showGrid,
+                                const FrameData* shapePreview = nullptr) {
+    outBuf.resize(CANVAS_PIXELS);
+    uint32_t bg = paletteARGB(0, paperDark);
+    uint32_t gridCol = paperDark ? 0xFF2A2A34u : 0xFFE2DFD4u;
+    uint32_t onionTint = paperDark ? 0xFF6EA8FFu : 0xFFE07030u;
+
+    for (int y = 0; y < CANVAS_H; ++y) {
+        bool gridY = showGrid && ((y % 16) == 0);
+        for (int x = 0; x < CANVAS_W; ++x) {
+            int idx = y * CANVAS_W + x;
+            uint8_t v = shapePreview ? (*shapePreview)[idx] : frame[idx];
+            uint32_t col = bg;
+            if (v != 0) {
+                col = paletteARGB(v, paperDark);
+            } else {
+                if (showGrid && (gridY || (x % 16) == 0)) {
+                    col = gridCol;
+                }
+                if (onionPrev && (*onionPrev)[idx] != 0) {
+                    col = blendARGB(col, onionTint, 78);
+                }
+            }
+            outBuf[idx] = col;
+        }
+    }
+}
+
+struct UndoEntry {
+    int frameIdx = 0;
+    FrameData data;
+};
+
+int main(int, char**) {
+    SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0"); // crisp nearest-neighbor 2x pixels
+
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) < 0 || TTF_Init() < 0) {
+        fprintf(stderr, "SDL init error: %s\n", SDL_GetError());
+        return 1;
+    }
+    SDL_ShowCursor(SDL_DISABLE);
+
+    int displays = SDL_GetNumVideoDisplays();
+    int topDisplay = 0;
+    const char* topEnv = getenv("BANANA_TOP");
+    std::string topConnector = topEnv ? topEnv : "DSI-2";
+    for (int i = 0; i < displays; ++i) {
+        const char* name = SDL_GetDisplayName(i);
+        if (name && std::strstr(name, topConnector.c_str())) topDisplay = i;
+    }
+    int bottomDisplay = (displays > 1 && topDisplay == 0) ? 1 : 0;
+
+    SDL_Window* topWin = SDL_CreateWindow("RGDS Flipnote Top",
+        SDL_WINDOWPOS_UNDEFINED_DISPLAY(topDisplay), SDL_WINDOWPOS_UNDEFINED_DISPLAY(topDisplay),
+        UI_W, UI_H, SDL_WINDOW_FULLSCREEN_DESKTOP);
+    SDL_Renderer* topRen = SDL_CreateRenderer(topWin, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    SDL_RenderSetLogicalSize(topRen, UI_W, UI_H);
+
+    SDL_Window* botWin = nullptr;
+    SDL_Renderer* botRen = nullptr;
+    if (displays > 1) {
+        botWin = SDL_CreateWindow("RGDS Flipnote Bottom",
+            SDL_WINDOWPOS_UNDEFINED_DISPLAY(bottomDisplay), SDL_WINDOWPOS_UNDEFINED_DISPLAY(bottomDisplay),
+            UI_W, UI_H, SDL_WINDOW_FULLSCREEN_DESKTOP);
+        botRen = SDL_CreateRenderer(botWin, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+        SDL_RenderSetLogicalSize(botRen, UI_W, UI_H);
+    }
+
+    TTF_Font* fontBig = TTF_OpenFont("font.ttf", 22);
+    TTF_Font* fontMed = TTF_OpenFont("font.ttf", 16);
+    TTF_Font* fontSmall = TTF_OpenFont("font.ttf", 14);
+    TTF_Font* fontTiny = TTF_OpenFont("font.ttf", 12);
+
+    for (int i = 0; i < SDL_NumJoysticks(); ++i) {
+        if (SDL_IsGameController(i)) { SDL_GameControllerOpen(i); break; }
+    }
+
+    SDL_Texture* topTex = SDL_CreateTexture(topRen, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, CANVAS_W, CANVAS_H);
+    SDL_Texture* botTex = botRen
+        ? SDL_CreateTexture(botRen, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, CANVAS_W, CANVAS_H)
+        : nullptr;
+
+    Project proj;
+    std::string activeProjectName = "autosave.flp";
+    loadProjectFile(AUTOSAVE_PATH, proj);
+
+    int curFrame = 0;
+    ToolType tool = TOOL_PEN;
+    ToolType prevNonEraserTool = TOOL_PEN;
+    uint8_t curInk = 1; // Black/White primary ink
+    int sizeIdx = 1;    // 3px default
+    PatternType curPat = PAT_SOLID;
+    bool onionSkin = true;
+    bool showGrid = false;
+    bool playing = false;
+    Uint32 lastPlayStepMs = SDL_GetTicks();
+
+    std::vector<UndoEntry> undoStack;
+    std::vector<UndoEntry> redoStack;
+
+    // Load/Gallery overlay state
+    bool inGallery = false;
+    std::vector<GalleryItem> galleryItems;
+    int gallerySel = 0;
+    int galleryScroll = 0;
+    Project galleryPreviewProj;
+    bool galleryHasPreview = false;
+
+    // Toast feedback on top screen
+    std::string toastText = "Ready! Draw on bottom screen";
+    Uint32 toastUntilMs = SDL_GetTicks() + 3000;
+    auto setToast = [&](const std::string& msg) {
+        toastText = msg;
+        toastUntilMs = SDL_GetTicks() + 2600;
+    };
+
+    auto pushUndo = [&]() {
+        if (curFrame < 0 || curFrame >= (int)proj.frames.size()) return;
+        undoStack.push_back(UndoEntry{ curFrame, proj.frames[curFrame] });
+        if ((int)undoStack.size() > MAX_UNDO) undoStack.erase(undoStack.begin());
+        redoStack.clear();
+    };
+
+    bool canvasDirty = true;
+
+    auto doUndo = [&]() {
+        if (undoStack.empty()) { setToast("Nothing to undo"); return; }
+        UndoEntry e = undoStack.back();
+        undoStack.pop_back();
+        if (e.frameIdx >= 0 && e.frameIdx < (int)proj.frames.size()) {
+            redoStack.push_back(UndoEntry{ e.frameIdx, proj.frames[e.frameIdx] });
+            if ((int)redoStack.size() > MAX_UNDO) redoStack.erase(redoStack.begin());
+            curFrame = e.frameIdx;
+            proj.frames[curFrame] = e.data;
+            canvasDirty = true;
+            setToast("Undo");
+        }
+    };
+
+    auto doRedo = [&]() {
+        if (redoStack.empty()) { setToast("Nothing to redo"); return; }
+        UndoEntry e = redoStack.back();
+        redoStack.pop_back();
+        if (e.frameIdx >= 0 && e.frameIdx < (int)proj.frames.size()) {
+            undoStack.push_back(UndoEntry{ e.frameIdx, proj.frames[e.frameIdx] });
+            if ((int)undoStack.size() > MAX_UNDO) undoStack.erase(undoStack.begin());
+            curFrame = e.frameIdx;
+            proj.frames[curFrame] = e.data;
+            canvasDirty = true;
+            setToast("Redo");
+        }
+    };
+
+    auto refreshGalleryPreview = [&]() {
+        galleryHasPreview = false;
+        if (galleryItems.empty()) return;
+        gallerySel = std::clamp(gallerySel, 0, (int)galleryItems.size() - 1);
+        if (gallerySel < galleryScroll) galleryScroll = gallerySel;
+        if (gallerySel >= galleryScroll + 6) galleryScroll = gallerySel - 5;
+        galleryScroll = std::clamp(galleryScroll, 0, std::max(0, (int)galleryItems.size() - 6));
+        if (loadProjectFile(galleryItems[gallerySel].fullPath, galleryPreviewProj)) {
+            galleryHasPreview = true;
+        }
+        canvasDirty = true;
+    };
+
+    auto openGallery = [&]() {
+        playing = false;
+        galleryItems = scanProjects();
+        gallerySel = 0;
+        galleryScroll = 0;
+        inGallery = true;
+        refreshGalleryPreview();
+    };
+
+    auto doSaveProject = [&]() {
+        std::string fname = "flip_" + makeTimestampString() + ".flp";
+        std::string full = std::string(PROJECTS_DIR) + "/" + fname;
+        bool ok1 = saveProjectFile(full, proj);
+        saveProjectFile(AUTOSAVE_PATH, proj);
+        if (ok1) {
+            activeProjectName = fname;
+            setToast("Saved: " + fname);
+        } else {
+            setToast("Save failed!");
+        }
+    };
+
+    auto doExportBmp = [&]() {
+        std::string outPath;
+        if (exportFrameBmp(proj.frames[curFrame], proj.paperDark, outPath)) {
+            size_t slash = outPath.rfind('/');
+            setToast("Exported: " + (slash != std::string::npos ? outPath.substr(slash + 1) : outPath));
+        } else {
+            setToast("BMP export failed!");
+        }
+    };
+
+    // Layout rects on Bottom Screen (640x480)
+    const SDL_Rect canvasRect{ 64, 48, 512, 384 };
+
+    // Top bar
+    const SDL_Rect btnModePaint{ 6, 6, 66, 34 };
+    const SDL_Rect btnModeAnim{ 76, 6, 66, 34 };
+    const SDL_Rect btnPaper{ 150, 6, 70, 34 };
+    const SDL_Rect btnOnionOrGrid{ 226, 6, 76, 34 };
+    const SDL_Rect btnClear{ 310, 6, 62, 34 };
+    const SDL_Rect btnNew{ 378, 6, 56, 34 };
+    const SDL_Rect btnLoad{ 440, 6, 62, 34 };
+    const SDL_Rect btnSave{ 508, 6, 60, 34 };
+    const SDL_Rect btnBmp{ 574, 6, 60, 34 };
+
+    // Left rail: tools + undo/redo
+    const SDL_Rect btnTools[5] = {
+        { 4, 52, 54, 48 },
+        { 4, 106, 54, 48 },
+        { 4, 160, 54, 48 },
+        { 4, 214, 54, 48 },
+        { 4, 268, 54, 48 }
+    };
+    const char* TOOL_LABELS[5] = { "Pen", "Eras", "Fill", "Line", "Rect" };
+    const SDL_Rect btnUndo{ 4, 326, 54, 48 };
+    const SDL_Rect btnRedo{ 4, 380, 54, 48 };
+
+    // Right rail: 4 colors + 4 sizes + 4 patterns
+    const SDL_Rect btnCols[4] = {
+        { 582, 52, 54, 38 },
+        { 582, 94, 54, 38 },
+        { 582, 136, 54, 38 },
+        { 582, 178, 54, 38 }
+    };
+    const SDL_Rect btnSizes[4] = {
+        { 582, 226, 25, 34 },
+        { 611, 226, 25, 34 },
+        { 582, 264, 25, 34 },
+        { 611, 264, 25, 34 }
+    };
+    const SDL_Rect btnPats[4] = {
+        { 582, 312, 25, 42 },
+        { 611, 312, 25, 42 },
+        { 582, 358, 25, 42 },
+        { 611, 358, 25, 42 }
+    };
+
+    // Bottom bar (Anim mode) with direct FPS - / val / + stepper
+    const SDL_Rect btnPlay{ 6, 439, 64, 36 };
+    const SDL_Rect btnFpsDec{ 74, 439, 32, 36 };
+    const SDL_Rect btnFps{ 108, 439, 62, 36 };
+    const SDL_Rect btnFpsInc{ 172, 439, 32, 36 };
+    const SDL_Rect btnPrev{ 210, 439, 44, 36 };
+    const SDL_Rect rectFramePill{ 256, 439, 84, 36 };
+    const SDL_Rect btnNext{ 342, 439, 44, 36 };
+    const SDL_Rect btnAddFr{ 392, 439, 76, 36 };
+    const SDL_Rect btnDupFr{ 474, 439, 76, 36 };
+    const SDL_Rect btnDelFr{ 556, 439, 78, 36 };
+
+    // Bottom bar (Paint mode)
+    const SDL_Rect btnFlipH{ 6, 439, 78, 36 };
+    const SDL_Rect btnFlipV{ 90, 439, 78, 36 };
+    const SDL_Rect btnToAnim{ 494, 439, 140, 36 };
+
+    // Gallery modal buttons
+    const SDL_Rect btnGalBack{ 16, 12, 92, 36 };
+    const SDL_Rect btnGalOpen{ 118, 12, 108, 36 };
+    const SDL_Rect btnGalDel{ 236, 12, 96, 36 };
+    const SDL_Rect btnGalUp{ 474, 12, 72, 36 };
+    const SDL_Rect btnGalDn{ 552, 12, 72, 36 };
+
+    // Drawing stroke state
+    bool drawing = false;
+    bool activeFingerValid = false;
+    SDL_FingerID activeFingerId = 0;
+    int lastCx = 0, lastCy = 0;
+    int shapeStartX = 0, shapeStartY = 0;
+    int shapeCurX = 0, shapeCurY = 0;
+    FrameData shapePreviewFrame{};
+
+    auto screenToCanvas = [&](int sx, int sy, int& cx, int& cy) -> bool {
+        if (sx < canvasRect.x || sx >= canvasRect.x + canvasRect.w ||
+            sy < canvasRect.y || sy >= canvasRect.y + canvasRect.h) return false;
+        cx = std::clamp((sx - canvasRect.x) / 2, 0, CANVAS_W - 1);
+        cy = std::clamp((sy - canvasRect.y) / 2, 0, CANVAS_H - 1);
+        return true;
+    };
+
+    auto screenToCanvasClamped = [&](int sx, int sy, int& cx, int& cy) {
+        cx = std::clamp((sx - canvasRect.x) / 2, 0, CANVAS_W - 1);
+        cy = std::clamp((sy - canvasRect.y) / 2, 0, CANVAS_H - 1);
+    };
+
+    auto handlePointerDown = [&](int tx, int ty) {
+        SDL_Point p{ tx, ty };
+
+        if (inGallery) {
+            if (SDL_PointInRect(&p, &btnGalBack)) {
+                inGallery = false;
+                canvasDirty = true;
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnGalUp)) {
+                gallerySel--;
+                refreshGalleryPreview();
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnGalDn)) {
+                gallerySel++;
+                refreshGalleryPreview();
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnGalOpen) && !galleryItems.empty()) {
+                Project loaded;
+                if (loadProjectFile(galleryItems[gallerySel].fullPath, loaded)) {
+                    proj = std::move(loaded);
+                    curFrame = 0;
+                    undoStack.clear();
+                    redoStack.clear();
+                    activeProjectName = galleryItems[gallerySel].filename;
+                    inGallery = false;
+                    canvasDirty = true;
+                    setToast("Loaded: " + activeProjectName);
+                } else {
+                    setToast("Failed to load file!");
+                }
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnGalDel) && !galleryItems.empty()) {
+                std::string delName = galleryItems[gallerySel].filename;
+                std::remove(galleryItems[gallerySel].fullPath.c_str());
+                galleryItems = scanProjects();
+                refreshGalleryPreview();
+                setToast("Deleted: " + delName);
+                return;
+            }
+            for (int r = 0; r < 6; ++r) {
+                SDL_Rect rowR{ 16, 64 + r * 62, 608, 56 };
+                int idx = galleryScroll + r;
+                if (idx < (int)galleryItems.size() && SDL_PointInRect(&p, &rowR)) {
+                    if (gallerySel == idx) {
+                        Project loaded;
+                        if (loadProjectFile(galleryItems[gallerySel].fullPath, loaded)) {
+                            proj = std::move(loaded);
+                            curFrame = 0;
+                            undoStack.clear();
+                            redoStack.clear();
+                            activeProjectName = galleryItems[gallerySel].filename;
+                            inGallery = false;
+                            canvasDirty = true;
+                            setToast("Loaded: " + activeProjectName);
+                        }
+                    } else {
+                        gallerySel = idx;
+                        refreshGalleryPreview();
+                    }
+                    return;
+                }
+            }
+            return;
+        }
+
+        // Canvas hit?
+        int cx = 0, cy = 0;
+        if (screenToCanvas(tx, ty, cx, cy)) {
+            if (playing) playing = false;
+            if (tool == TOOL_FILL) {
+                pushUndo();
+                floodFill(proj.frames[curFrame], cx, cy, curInk, curPat);
+                canvasDirty = true;
+                return;
+            }
+            drawing = true;
+            lastCx = cx;
+            lastCy = cy;
+            shapeStartX = cx;
+            shapeStartY = cy;
+            shapeCurX = cx;
+            shapeCurY = cy;
+            if (tool == TOOL_PEN || tool == TOOL_ERASER) {
+                pushUndo();
+                int rad = (tool == TOOL_ERASER) ? (BRUSH_RADII[sizeIdx] + 1) : BRUSH_RADII[sizeIdx];
+                drawBrushDisc(proj.frames[curFrame], cx, cy, rad, curInk, curPat, tool == TOOL_ERASER);
+                canvasDirty = true;
+            } else {
+                shapePreviewFrame = proj.frames[curFrame];
+                if (tool == TOOL_LINE) drawBrushLine(shapePreviewFrame, cx, cy, cx, cy, BRUSH_RADII[sizeIdx], curInk, curPat, false);
+                else if (tool == TOOL_RECT) drawRectShape(shapePreviewFrame, cx, cy, cx, cy, BRUSH_RADII[sizeIdx], curInk, curPat);
+                canvasDirty = true;
+            }
+            return;
+        }
+
+        // Top bar buttons
+        if (SDL_PointInRect(&p, &btnModePaint)) {
+            proj.modeAnim = false;
+            playing = false;
+            canvasDirty = true;
+            setToast("Paint Mode (single drawing)");
+            return;
+        }
+        if (SDL_PointInRect(&p, &btnModeAnim)) {
+            proj.modeAnim = true;
+            canvasDirty = true;
+            setToast("Flipnote Anim Mode");
+            return;
+        }
+        if (SDL_PointInRect(&p, &btnPaper)) {
+            proj.paperDark = !proj.paperDark;
+            canvasDirty = true;
+            setToast(proj.paperDark ? "Paper: Black" : "Paper: White");
+            return;
+        }
+        if (SDL_PointInRect(&p, &btnOnionOrGrid)) {
+            if (proj.modeAnim) {
+                onionSkin = !onionSkin;
+                setToast(onionSkin ? "Onion Skin: ON" : "Onion Skin: OFF");
+            } else {
+                showGrid = !showGrid;
+                setToast(showGrid ? "16px Grid: ON" : "16px Grid: OFF");
+            }
+            canvasDirty = true;
+            return;
+        }
+        if (SDL_PointInRect(&p, &btnClear)) {
+            pushUndo();
+            proj.frames[curFrame].fill(0);
+            canvasDirty = true;
+            setToast("Cleared frame (L1 to Undo)");
+            return;
+        }
+        if (SDL_PointInRect(&p, &btnNew)) {
+            saveProjectFile(AUTOSAVE_PATH, proj);
+            bool keepAnim = proj.modeAnim;
+            bool keepDark = proj.paperDark;
+            proj = Project();
+            proj.modeAnim = keepAnim;
+            proj.paperDark = keepDark;
+            curFrame = 0;
+            playing = false;
+            undoStack.clear();
+            redoStack.clear();
+            activeProjectName = "untitled.flp";
+            canvasDirty = true;
+            setToast("New blank canvas");
+            return;
+        }
+        if (SDL_PointInRect(&p, &btnLoad)) { openGallery(); return; }
+        if (SDL_PointInRect(&p, &btnSave)) { doSaveProject(); return; }
+        if (SDL_PointInRect(&p, &btnBmp)) { doExportBmp(); return; }
+
+        // Left rail: tools & undo/redo
+        for (int i = 0; i < 5; ++i) {
+            if (SDL_PointInRect(&p, &btnTools[i])) {
+                tool = (ToolType)i;
+                if (tool != TOOL_ERASER) prevNonEraserTool = tool;
+                setToast(std::string("Tool: ") + TOOL_LABELS[i]);
+                return;
+            }
+        }
+        if (SDL_PointInRect(&p, &btnUndo)) { doUndo(); return; }
+        if (SDL_PointInRect(&p, &btnRedo)) { doRedo(); return; }
+
+        // Right rail: colors, sizes, patterns
+        for (int i = 0; i < 4; ++i) {
+            if (SDL_PointInRect(&p, &btnCols[i])) {
+                curInk = (uint8_t)(i + 1);
+                if (tool == TOOL_ERASER) tool = prevNonEraserTool;
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnSizes[i])) {
+                sizeIdx = i;
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnPats[i])) {
+                curPat = (PatternType)i;
+                if (tool == TOOL_ERASER) tool = prevNonEraserTool;
+                return;
+            }
+        }
+
+        // Bottom bar
+        if (proj.modeAnim) {
+            if (SDL_PointInRect(&p, &btnPlay)) {
+                playing = !playing;
+                lastPlayStepMs = SDL_GetTicks();
+                canvasDirty = true;
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnFpsDec)) {
+                if (proj.fpsIdx > 0) proj.fpsIdx--;
+                setToast("Speed: " + std::to_string(FPS_OPTIONS[proj.fpsIdx]) + " FPS");
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnFpsInc)) {
+                if (proj.fpsIdx < NUM_FPS - 1) proj.fpsIdx++;
+                setToast("Speed: " + std::to_string(FPS_OPTIONS[proj.fpsIdx]) + " FPS");
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnFps)) {
+                proj.fpsIdx = (proj.fpsIdx + 1) % NUM_FPS;
+                setToast("Speed: " + std::to_string(FPS_OPTIONS[proj.fpsIdx]) + " FPS");
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnPrev)) {
+                playing = false;
+                curFrame = (curFrame - 1 + (int)proj.frames.size()) % (int)proj.frames.size();
+                canvasDirty = true;
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnNext)) {
+                playing = false;
+                curFrame = (curFrame + 1) % (int)proj.frames.size();
+                canvasDirty = true;
+                return;
+            }
+            if (SDL_PointInRect(&p, &rectFramePill)) {
+                playing = false;
+                curFrame = 0;
+                canvasDirty = true;
+                setToast("Jumped to Frame 1");
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnAddFr)) {
+                playing = false;
+                if ((int)proj.frames.size() >= MAX_FRAMES) { setToast("Max 99 frames!"); return; }
+                FrameData blank{};
+                blank.fill(0);
+                proj.frames.insert(proj.frames.begin() + curFrame + 1, blank);
+                curFrame++;
+                undoStack.clear();
+                redoStack.clear();
+                canvasDirty = true;
+                setToast("Added Frame " + std::to_string(curFrame + 1));
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnDupFr)) {
+                playing = false;
+                if ((int)proj.frames.size() >= MAX_FRAMES) { setToast("Max 99 frames!"); return; }
+                FrameData copy = proj.frames[curFrame];
+                proj.frames.insert(proj.frames.begin() + curFrame + 1, copy);
+                curFrame++;
+                undoStack.clear();
+                redoStack.clear();
+                canvasDirty = true;
+                setToast("Duplicated -> Frame " + std::to_string(curFrame + 1));
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnDelFr)) {
+                playing = false;
+                if (proj.frames.size() <= 1) {
+                    pushUndo();
+                    proj.frames[0].fill(0);
+                    setToast("Cleared only frame");
+                } else {
+                    proj.frames.erase(proj.frames.begin() + curFrame);
+                    if (curFrame >= (int)proj.frames.size()) curFrame = (int)proj.frames.size() - 1;
+                    undoStack.clear();
+                    redoStack.clear();
+                    setToast("Deleted frame");
+                }
+                canvasDirty = true;
+                return;
+            }
+        } else {
+            if (SDL_PointInRect(&p, &btnFlipH)) {
+                pushUndo();
+                flipHorizontal(proj.frames[curFrame]);
+                canvasDirty = true;
+                setToast("Flipped Horizontal");
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnFlipV)) {
+                pushUndo();
+                flipVertical(proj.frames[curFrame]);
+                canvasDirty = true;
+                setToast("Flipped Vertical");
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnToAnim)) {
+                proj.modeAnim = true;
+                canvasDirty = true;
+                setToast("Switched to Anim Mode");
+                return;
+            }
+        }
+    };
+
+    auto handlePointerMove = [&](int tx, int ty) {
+        if (!drawing || inGallery) return;
+        int cx = 0, cy = 0;
+        screenToCanvasClamped(tx, ty, cx, cy);
+        if (tool == TOOL_PEN || tool == TOOL_ERASER) {
+            int rad = (tool == TOOL_ERASER) ? (BRUSH_RADII[sizeIdx] + 1) : BRUSH_RADII[sizeIdx];
+            drawBrushLine(proj.frames[curFrame], lastCx, lastCy, cx, cy, rad, curInk, curPat, tool == TOOL_ERASER);
+            lastCx = cx;
+            lastCy = cy;
+            canvasDirty = true;
+        } else if (tool == TOOL_LINE || tool == TOOL_RECT) {
+            shapeCurX = cx;
+            shapeCurY = cy;
+            shapePreviewFrame = proj.frames[curFrame];
+            if (tool == TOOL_LINE) {
+                drawBrushLine(shapePreviewFrame, shapeStartX, shapeStartY, shapeCurX, shapeCurY, BRUSH_RADII[sizeIdx], curInk, curPat, false);
+            } else {
+                drawRectShape(shapePreviewFrame, shapeStartX, shapeStartY, shapeCurX, shapeCurY, BRUSH_RADII[sizeIdx], curInk, curPat);
+            }
+            canvasDirty = true;
+        }
+    };
+
+    auto handlePointerUp = [&]() {
+        if (!drawing) return;
+        if (tool == TOOL_LINE || tool == TOOL_RECT) {
+            pushUndo();
+            proj.frames[curFrame] = shapePreviewFrame;
+            canvasDirty = true;
+        }
+        drawing = false;
+    };
+
+    std::vector<uint32_t> topPixels(CANVAS_PIXELS, 0);
+    std::vector<uint32_t> botPixels(CANVAS_PIXELS, 0);
+
+    bool running = true;
+    SDL_Event e;
+
+    while (running) {
+        while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_QUIT) {
+                running = false;
+            } else if (e.type == SDL_KEYDOWN) {
+                if (e.key.keysym.sym == SDLK_ESCAPE || e.key.keysym.sym == SDLK_q) running = false;
+            } else if (e.type == SDL_CONTROLLERBUTTONDOWN) {
+                switch (e.cbutton.button) {
+                    case SDL_CONTROLLER_BUTTON_START:
+                        running = false;
+                        break;
+                    case SDL_CONTROLLER_BUTTON_B:
+                        if (inGallery) {
+                            inGallery = false;
+                            canvasDirty = true;
+                        }
+                        break;
+                    case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:
+                        if (!inGallery) doUndo();
+                        break;
+                    case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER:
+                        if (!inGallery) doRedo();
+                        break;
+                    case SDL_CONTROLLER_BUTTON_Y:
+                        if (!inGallery) {
+                            if (tool == TOOL_ERASER) {
+                                tool = prevNonEraserTool;
+                                setToast(std::string("Tool: ") + TOOL_LABELS[(int)tool]);
+                            } else {
+                                prevNonEraserTool = tool;
+                                tool = TOOL_ERASER;
+                                setToast("Tool: Eraser");
+                            }
+                        }
+                        break;
+                    case SDL_CONTROLLER_BUTTON_X:
+                        if (!inGallery) {
+                            if (proj.modeAnim) {
+                                onionSkin = !onionSkin;
+                                setToast(onionSkin ? "Onion Skin: ON" : "Onion Skin: OFF");
+                            } else {
+                                showGrid = !showGrid;
+                                setToast(showGrid ? "16px Grid: ON" : "16px Grid: OFF");
+                            }
+                            canvasDirty = true;
+                        }
+                        break;
+                    case SDL_CONTROLLER_BUTTON_A:
+                        if (inGallery) {
+                            if (!galleryItems.empty()) {
+                                Project loaded;
+                                if (loadProjectFile(galleryItems[gallerySel].fullPath, loaded)) {
+                                    proj = std::move(loaded);
+                                    curFrame = 0;
+                                    undoStack.clear();
+                                    redoStack.clear();
+                                    activeProjectName = galleryItems[gallerySel].filename;
+                                    inGallery = false;
+                                    canvasDirty = true;
+                                    setToast("Loaded: " + activeProjectName);
+                                }
+                            }
+                        } else if (proj.modeAnim) {
+                            playing = !playing;
+                            lastPlayStepMs = SDL_GetTicks();
+                            canvasDirty = true;
+                        }
+                        break;
+                    case SDL_CONTROLLER_BUTTON_BACK:
+                        if (!inGallery) {
+                            doSaveProject();
+                            doExportBmp();
+                        }
+                        break;
+                    case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
+                        if (!inGallery && proj.modeAnim && playing) {
+                            if (proj.fpsIdx > 0) proj.fpsIdx--;
+                            setToast("Speed: " + std::to_string(FPS_OPTIONS[proj.fpsIdx]) + " FPS");
+                        } else if (!inGallery && proj.modeAnim) {
+                            curFrame = (curFrame - 1 + (int)proj.frames.size()) % (int)proj.frames.size();
+                            canvasDirty = true;
+                        } else if (!inGallery) {
+                            curInk = (uint8_t)((curInk + 2) % 4 + 1);
+                        }
+                        break;
+                    case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
+                        if (!inGallery && proj.modeAnim && playing) {
+                            if (proj.fpsIdx < NUM_FPS - 1) proj.fpsIdx++;
+                            setToast("Speed: " + std::to_string(FPS_OPTIONS[proj.fpsIdx]) + " FPS");
+                        } else if (!inGallery && proj.modeAnim) {
+                            curFrame = (curFrame + 1) % (int)proj.frames.size();
+                            canvasDirty = true;
+                        } else if (!inGallery) {
+                            curInk = (uint8_t)((curInk % 4) + 1);
+                        }
+                        break;
+                    case SDL_CONTROLLER_BUTTON_DPAD_UP:
+                        if (inGallery) {
+                            gallerySel--;
+                            refreshGalleryPreview();
+                        } else if (proj.modeAnim && playing) {
+                            if (proj.fpsIdx < NUM_FPS - 1) proj.fpsIdx++;
+                            setToast("Speed: " + std::to_string(FPS_OPTIONS[proj.fpsIdx]) + " FPS");
+                        } else {
+                            sizeIdx = std::min(3, sizeIdx + 1);
+                        }
+                        break;
+                    case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
+                        if (inGallery) {
+                            gallerySel++;
+                            refreshGalleryPreview();
+                        } else if (proj.modeAnim && playing) {
+                            if (proj.fpsIdx > 0) proj.fpsIdx--;
+                            setToast("Speed: " + std::to_string(FPS_OPTIONS[proj.fpsIdx]) + " FPS");
+                        } else {
+                            sizeIdx = std::max(0, sizeIdx - 1);
+                        }
+                        break;
+                }
+            } else if (e.type == SDL_FINGERDOWN) {
+                if (!activeFingerValid) {
+                    activeFingerValid = true;
+                    activeFingerId = e.tfinger.fingerId;
+                    int tx = (int)(e.tfinger.x * UI_W);
+                    int ty = (int)(e.tfinger.y * UI_H);
+                    handlePointerDown(tx, ty);
+                }
+            } else if (e.type == SDL_FINGERMOTION) {
+                if (activeFingerValid && e.tfinger.fingerId == activeFingerId) {
+                    int tx = (int)(e.tfinger.x * UI_W);
+                    int ty = (int)(e.tfinger.y * UI_H);
+                    handlePointerMove(tx, ty);
+                }
+            } else if (e.type == SDL_FINGERUP) {
+                if (activeFingerValid && e.tfinger.fingerId == activeFingerId) {
+                    activeFingerValid = false;
+                    handlePointerUp();
+                }
+            } else if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT) {
+                handlePointerDown(e.button.x, e.button.y);
+            } else if (e.type == SDL_MOUSEMOTION && (e.motion.state & SDL_BUTTON_LMASK)) {
+                handlePointerMove(e.motion.x, e.motion.y);
+            } else if (e.type == SDL_MOUSEBUTTONUP && e.button.button == SDL_BUTTON_LEFT) {
+                handlePointerUp();
+            }
+        }
+
+        Uint32 now = SDL_GetTicks();
+        if (playing && proj.modeAnim && proj.frames.size() > 1 && !inGallery) {
+            Uint32 stepMs = (Uint32)(1000 / FPS_OPTIONS[proj.fpsIdx]);
+            if (now - lastPlayStepMs >= stepMs) {
+                lastPlayStepMs = now;
+                curFrame = (curFrame + 1) % (int)proj.frames.size();
+                canvasDirty = true;
+            }
+        }
+
+        // Update canvas textures only when dirty
+        if (canvasDirty) {
+            canvasDirty = false;
+            const FrameData* shapePrev = (drawing && (tool == TOOL_LINE || tool == TOOL_RECT)) ? &shapePreviewFrame : nullptr;
+
+            if (inGallery && galleryHasPreview) {
+                renderFrameToPixels(topPixels, galleryPreviewProj.frames[0], nullptr, galleryPreviewProj.paperDark, false, nullptr);
+            } else {
+                renderFrameToPixels(topPixels, proj.frames[curFrame], nullptr, proj.paperDark, false, shapePrev);
+            }
+            SDL_UpdateTexture(topTex, nullptr, topPixels.data(), CANVAS_W * (int)sizeof(uint32_t));
+
+            if (botTex) {
+                const FrameData* onionPrev = nullptr;
+                if (proj.modeAnim && onionSkin && !playing && curFrame > 0) {
+                    onionPrev = &proj.frames[curFrame - 1];
+                }
+                renderFrameToPixels(botPixels, proj.frames[curFrame], onionPrev, proj.paperDark, !proj.modeAnim && showGrid, shapePrev);
+                SDL_UpdateTexture(botTex, nullptr, botPixels.data(), CANVAS_W * (int)sizeof(uint32_t));
+            }
+        }
+
+        SDL_Color white{245, 245, 250, 255};
+        SDL_Color gray{165, 165, 182, 255};
+        SDL_Color orange{242, 106, 33, 255};
+        SDL_Color green{92, 214, 128, 255};
+        SDL_Color amber{245, 192, 85, 255};
+
+        // --- TOP SCREEN: Clean Flipnote Studio Theatre / Preview ---
+        SDL_SetRenderDrawColor(topRen, 26, 24, 32, 255);
+        SDL_RenderClear(topRen);
+
+        // Header bar
+        SDL_Rect topHdr{ 0, 0, UI_W, 40 };
+        SDL_SetRenderDrawColor(topRen, 38, 35, 46, 255);
+        SDL_RenderFillRect(topRen, &topHdr);
+        SDL_SetRenderDrawColor(topRen, orange.r, orange.g, orange.b, 255);
+        SDL_RenderDrawLine(topRen, 0, 39, UI_W, 39);
+
+        drawFrogIcon(topRen, 14, 10);
+        drawText(topRen, fontBig, "RGDS Flipnote", 46, 8, white);
+
+        std::ostringstream sMode;
+        if (inGallery) {
+            sMode << "GALLERY PREVIEW";
+        } else if (proj.modeAnim) {
+            sMode << (playing ? "PLAY " : "ANIM ")
+                  << (curFrame + 1) << "/" << proj.frames.size()
+                  << " | " << FPS_OPTIONS[proj.fpsIdx] << " FPS";
+        } else {
+            sMode << "PAINT | 256x192";
+        }
+        drawText(topRen, fontSmall, sMode.str(), 234, 13, playing ? green : amber);
+        {
+            int fw = 0, fh = 0;
+            if (fontTiny) TTF_SizeUTF8(fontTiny, activeProjectName.c_str(), &fw, &fh);
+            drawText(topRen, fontTiny, activeProjectName, std::max(440, UI_W - 12 - fw), 14, gray);
+        }
+
+        // Clean 512x384 preview frame (with Flipnote notebook border)
+        SDL_Rect topBorder{ 61, 45, 518, 390 };
+        SDL_SetRenderDrawColor(topRen, orange.r, orange.g, orange.b, 255);
+        SDL_RenderFillRect(topRen, &topBorder);
+        SDL_Rect topArt{ 64, 48, 512, 384 };
+        SDL_RenderCopy(topRen, topTex, nullptr, &topArt);
+
+        // Timeline progress bar under preview in Anim mode
+        if (proj.modeAnim && !inGallery) {
+            SDL_Rect barBg{ 64, 439, 512, 6 };
+            SDL_SetRenderDrawColor(topRen, 50, 48, 62, 255);
+            SDL_RenderFillRect(topRen, &barBg);
+            int segW = std::max(8, 512 / (int)proj.frames.size());
+            int segX = 64 + (int)((double)curFrame / std::max(1, (int)proj.frames.size()) * 512.0);
+            SDL_Rect barFg{ segX, 439, std::min(segW, 576 - segX), 6 };
+            SDL_SetRenderDrawColor(topRen, playing ? green.r : orange.r, playing ? green.g : orange.g, playing ? green.b : orange.b, 255);
+            SDL_RenderFillRect(topRen, &barFg);
+        }
+
+        // Bottom status / toast bar on top screen
+        if (now < toastUntilMs && !toastText.empty()) {
+            drawText(topRen, fontMed, toastText, 24, 452, green);
+        } else {
+            drawText(topRen, fontSmall, "L:Undo  R:Redo  Y:Eraser  X:Onion/Grid  A:Play  SEL:Save  START:Exit", 20, 454, gray);
+        }
+        SDL_RenderPresent(topRen);
+
+        // --- BOTTOM SCREEN: Touch Canvas + Flipnote Studio Toolbar ---
+        if (botRen) {
+            SDL_SetRenderDrawColor(botRen, 28, 26, 34, 255);
+            SDL_RenderClear(botRen);
+
+            if (inGallery) {
+                drawFlipButton(botRen, fontMed, btnGalBack, "Back", false);
+                drawFlipButton(botRen, fontMed, btnGalOpen, "Open", !galleryItems.empty(), !galleryItems.empty(), green);
+                drawFlipButton(botRen, fontMed, btnGalDel, "Delete", false, !galleryItems.empty());
+                drawFlipButton(botRen, fontMed, btnGalUp, "Up", false, !galleryItems.empty());
+                drawFlipButton(botRen, fontMed, btnGalDn, "Down", false, !galleryItems.empty());
+
+                if (galleryItems.empty()) {
+                    drawText(botRen, fontBig, "No saved projects yet.", 180, 210, gray);
+                } else {
+                    for (int r = 0; r < 6; ++r) {
+                        int idx = galleryScroll + r;
+                        if (idx >= (int)galleryItems.size()) break;
+                        const GalleryItem& gi = galleryItems[idx];
+                        bool isSel = (idx == gallerySel);
+                        SDL_Rect rowR{ 16, 64 + r * 62, 608, 56 };
+                        SDL_SetRenderDrawColor(botRen, isSel ? 58 : 38, isSel ? 46 : 38, isSel ? 42 : 48, 255);
+                        SDL_RenderFillRect(botRen, &rowR);
+                        SDL_SetRenderDrawColor(botRen, isSel ? orange.r : 72, isSel ? orange.g : 72, isSel ? orange.b : 88, 255);
+                        SDL_RenderDrawRect(botRen, &rowR);
+
+                        std::ostringstream l1, l2;
+                        l1 << gi.filename;
+                        l2 << (gi.modeAnim ? "Anim" : "Paint") << "  |  "
+                           << gi.frameCount << (gi.frameCount == 1 ? " frame" : " frames");
+                        drawText(botRen, fontMed, l1.str(), rowR.x + 14, rowR.y + 8, isSel ? white : gray);
+                        drawText(botRen, fontSmall, l2.str(), rowR.x + 14, rowR.y + 32, isSel ? amber : gray);
+                    }
+                }
+                drawText(botRen, fontSmall, "Tap item to preview on top screen, tap again or Open to load", 20, 448, gray);
+            } else {
+                // Top bar
+                drawFlipButton(botRen, fontSmall, btnModePaint, "Paint", !proj.modeAnim);
+                drawFlipButton(botRen, fontSmall, btnModeAnim, "Anim", proj.modeAnim);
+                drawFlipButton(botRen, fontSmall, btnPaper, proj.paperDark ? "Blk BG" : "Wht BG", false);
+                drawFlipButton(botRen, fontSmall, btnOnionOrGrid,
+                               proj.modeAnim ? "Onion" : "Grid",
+                               proj.modeAnim ? onionSkin : showGrid, true, green);
+                drawFlipButton(botRen, fontSmall, btnClear, "Clear", false);
+                drawFlipButton(botRen, fontSmall, btnNew, "New", false);
+                drawFlipButton(botRen, fontSmall, btnLoad, "Load", false);
+                drawFlipButton(botRen, fontSmall, btnSave, "Save", false);
+                drawFlipButton(botRen, fontSmall, btnBmp, "BMP", false);
+
+                // Left rail: Tools & Undo/Redo
+                for (int i = 0; i < 5; ++i) {
+                    drawFlipButton(botRen, fontSmall, btnTools[i], TOOL_LABELS[i], (int)tool == i);
+                }
+                drawFlipButton(botRen, fontSmall, btnUndo, "Undo", false, !undoStack.empty());
+                drawFlipButton(botRen, fontSmall, btnRedo, "Redo", false, !redoStack.empty());
+
+                // Right rail: 4 Flipnote colors
+                for (int i = 0; i < 4; ++i) {
+                    SDL_Rect r = btnCols[i];
+                    SDL_Color cc = argbToColor(paletteARGB((uint8_t)(i + 1), proj.paperDark));
+                    SDL_SetRenderDrawColor(botRen, cc.r, cc.g, cc.b, 255);
+                    SDL_RenderFillRect(botRen, &r);
+                    bool sel = (curInk == (uint8_t)(i + 1)) && (tool != TOOL_ERASER);
+                    if (sel) {
+                        SDL_SetRenderDrawColor(botRen, 255, 210, 60, 255);
+                        SDL_RenderDrawRect(botRen, &r);
+                        SDL_Rect r2{ r.x + 1, r.y + 1, r.w - 2, r.h - 2 };
+                        SDL_RenderDrawRect(botRen, &r2);
+                        SDL_Rect r3{ r.x + 2, r.y + 2, r.w - 4, r.h - 4 };
+                        SDL_RenderDrawRect(botRen, &r3);
+                    } else {
+                        SDL_SetRenderDrawColor(botRen, 110, 110, 128, 255);
+                        SDL_RenderDrawRect(botRen, &r);
+                    }
+                }
+
+                // Right rail: 4 Brush sizes with visual dot indicators
+                const int dotSizes[4] = { 3, 6, 11, 16 };
+                for (int i = 0; i < 4; ++i) {
+                    SDL_Rect r = btnSizes[i];
+                    drawFlipButton(botRen, fontTiny, r, "", sizeIdx == i);
+                    int ds = dotSizes[i];
+                    SDL_Rect dot{ r.x + (r.w - ds) / 2, r.y + (r.h - ds) / 2, ds, ds };
+                    SDL_SetRenderDrawColor(botRen, 255, 255, 255, 255);
+                    SDL_RenderFillRect(botRen, &dot);
+                }
+
+                // Right rail: 4 Dithering patterns with live pattern preview
+                SDL_Color inkC = argbToColor(paletteARGB(curInk, proj.paperDark));
+                SDL_Color bgC = argbToColor(paletteARGB(0, proj.paperDark));
+                for (int i = 0; i < 4; ++i) {
+                    SDL_Rect r = btnPats[i];
+                    SDL_SetRenderDrawColor(botRen, bgC.r, bgC.g, bgC.b, 255);
+                    SDL_RenderFillRect(botRen, &r);
+                    SDL_SetRenderDrawColor(botRen, inkC.r, inkC.g, inkC.b, 255);
+                    for (int py = 3; py < r.h - 3; py += 2) {
+                        for (int px = 3; px < r.w - 3; px += 2) {
+                            if (patternMatches(px / 2, py / 2, (PatternType)i)) {
+                                SDL_Rect cell{ r.x + px, r.y + py, 2, 2 };
+                                SDL_RenderFillRect(botRen, &cell);
+                            }
+                        }
+                    }
+                    bool sel = ((int)curPat == i);
+                    SDL_SetRenderDrawColor(botRen, sel ? 255 : 100, sel ? 180 : 100, sel ? 50 : 118, 255);
+                    SDL_RenderDrawRect(botRen, &r);
+                    if (sel) {
+                        SDL_Rect r2{ r.x + 1, r.y + 1, r.w - 2, r.h - 2 };
+                        SDL_RenderDrawRect(botRen, &r2);
+                    }
+                }
+                drawText(botRen, fontTiny, "Pattern", 584, 405, gray);
+
+                // Canvas border + 512x384 interactive canvas
+                SDL_Rect cBrd{ canvasRect.x - 2, canvasRect.y - 2, canvasRect.w + 4, canvasRect.h + 4 };
+                SDL_SetRenderDrawColor(botRen, playing ? green.r : orange.r, playing ? green.g : orange.g, playing ? green.b : orange.b, 255);
+                SDL_RenderDrawRect(botRen, &cBrd);
+                SDL_RenderCopy(botRen, botTex, nullptr, &canvasRect);
+
+                // Bottom bar
+                if (proj.modeAnim) {
+                    drawFlipButton(botRen, fontSmall, btnPlay, playing ? "Stop" : "Play", playing, true, green);
+                    drawFlipButton(botRen, fontMed, btnFpsDec, "-", false, proj.fpsIdx > 0);
+                    drawFlipButton(botRen, fontSmall, btnFps, std::to_string(FPS_OPTIONS[proj.fpsIdx]) + "fps", false);
+                    drawFlipButton(botRen, fontMed, btnFpsInc, "+", false, proj.fpsIdx < NUM_FPS - 1);
+                    drawFlipButton(botRen, fontMed, btnPrev, "<", false);
+                    std::ostringstream sFr;
+                    sFr << (curFrame + 1) << "/" << proj.frames.size();
+                    drawFlipButton(botRen, fontSmall, rectFramePill, sFr.str(), false);
+                    drawFlipButton(botRen, fontMed, btnNext, ">", false);
+                    drawFlipButton(botRen, fontSmall, btnAddFr, "+ Frame", false);
+                    drawFlipButton(botRen, fontSmall, btnDupFr, "Dup", false);
+                    drawFlipButton(botRen, fontSmall, btnDelFr, "Del", false);
+                } else {
+                    drawFlipButton(botRen, fontSmall, btnFlipH, "Flip H", false);
+                    drawFlipButton(botRen, fontSmall, btnFlipV, "Flip V", false);
+                    const char* patNames[4] = { "Solid", "50%", "25%", "Stripe" };
+                    std::ostringstream st;
+                    st << TOOL_LABELS[(int)tool] << " " << (BRUSH_RADII[sizeIdx] * 2 + 1) << "px  |  "
+                       << patNames[(int)curPat];
+                    drawText(botRen, fontMed, st.str(), 184, 448, gray);
+                    drawFlipButton(botRen, fontSmall, btnToAnim, "Animate ->", true, true, orange);
+                }
+            }
+
+            SDL_RenderPresent(botRen);
+        }
+
+        SDL_Delay(12);
+    }
+
+    // Auto-save current work on clean exit so nothing is ever lost
+    saveProjectFile(AUTOSAVE_PATH, proj);
+
+    if (botTex) SDL_DestroyTexture(botTex);
+    if (topTex) SDL_DestroyTexture(topTex);
+    if (fontBig) TTF_CloseFont(fontBig);
+    if (fontMed) TTF_CloseFont(fontMed);
+    if (fontSmall) TTF_CloseFont(fontSmall);
+    if (fontTiny) TTF_CloseFont(fontTiny);
+    if (botRen) SDL_DestroyRenderer(botRen);
+    if (botWin) SDL_DestroyWindow(botWin);
+    SDL_DestroyRenderer(topRen);
+    SDL_DestroyWindow(topWin);
+    TTF_Quit();
+    SDL_Quit();
+    return 0;
+}

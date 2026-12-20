@@ -1,0 +1,13 @@
+# Compiled binary and release archives
+rgds-flipnote
+*.zip
+*.o
+*.tmp
+
+# Local cross-compile sysroot and font binary (bundled in Releases)
+sysroot/
+font.ttf
+
+# Local user drawings and exports
+projects/
+exports/
