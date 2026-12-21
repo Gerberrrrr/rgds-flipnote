@@ -15,6 +15,8 @@
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <vector>
 
 static const int UI_W = 640;
@@ -27,6 +29,7 @@ static const int MAX_UNDO = 24;
 
 static const char* PROJECTS_DIR = "projects";
 static const char* AUTOSAVE_PATH = "projects/autosave.flp";
+static const char* HATENA_CONF_PATH = "hatena.conf";
 static const char* SCREENSHOTS_DIR = "/data/screenshots";
 
 // Indexed pixel values inside a Frame:
@@ -651,6 +654,246 @@ static bool exportFrameBmp(const FrameData& fr, bool paperDark, std::string& out
     return rc == 0;
 }
 
+struct HatenaConfig {
+    std::string serverUrl = "http://192.168.1.100:8088";
+    std::string nick = "RGDSUser";
+    std::string deviceId;
+};
+
+struct HatenaPost {
+    int id = 0;
+    std::string title;
+    std::string author;
+    int frames = 1;
+    int fps = 8;
+    bool paperDark = false;
+    int stars = 0;
+    long long createdTs = 0;
+    bool isMine = false;
+};
+
+static std::string trimWhitespace(const std::string& s) {
+    size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return "";
+    size_t e = s.find_last_not_of(" \t\r\n");
+    return s.substr(b, e - b + 1);
+}
+
+static std::string generateDeviceId() {
+    uint8_t buf[8] = {};
+    std::ifstream r("/dev/urandom", std::ios::binary);
+    if (r.is_open()) {
+        r.read((char*)buf, sizeof(buf));
+    } else {
+        uint64_t seed = (uint64_t)std::time(nullptr) ^ ((uint64_t)getpid() << 20);
+        std::memcpy(buf, &seed, sizeof(buf));
+    }
+    std::ostringstream o;
+    o << "rgds_";
+    for (uint8_t b : buf) {
+        o << std::hex << std::setw(2) << std::setfill('0') << (int)b;
+    }
+    return o.str();
+}
+
+static bool saveHatenaConfig(const HatenaConfig& cfg) {
+    std::string tmp = std::string(HATENA_CONF_PATH) + ".tmp";
+    std::ofstream f(tmp, std::ios::trunc);
+    if (!f.is_open()) return false;
+    f << "# RGDS Flipnote Hatena Online config\n"
+      << "server=" << cfg.serverUrl << "\n"
+      << "nick=" << cfg.nick << "\n"
+      << "device_id=" << cfg.deviceId << "\n";
+    f.flush();
+    bool ok = f.good();
+    f.close();
+    if (!ok) { std::remove(tmp.c_str()); return false; }
+    return std::rename(tmp.c_str(), HATENA_CONF_PATH) == 0;
+}
+
+static HatenaConfig loadHatenaConfig() {
+    HatenaConfig cfg;
+    std::ifstream f(HATENA_CONF_PATH);
+    std::string line;
+    while (std::getline(f, line)) {
+        std::string t = trimWhitespace(line);
+        if (t.empty() || t[0] == '#') continue;
+        size_t eq = t.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = trimWhitespace(t.substr(0, eq));
+        std::string v = trimWhitespace(t.substr(eq + 1));
+        if (k == "server" && !v.empty()) cfg.serverUrl = v;
+        else if (k == "nick" && !v.empty()) cfg.nick = v;
+        else if (k == "device_id" && !v.empty()) cfg.deviceId = v;
+    }
+    while (!cfg.serverUrl.empty() && cfg.serverUrl.back() == '/') cfg.serverUrl.pop_back();
+    if (cfg.deviceId.size() < 6) {
+        cfg.deviceId = generateDeviceId();
+        saveHatenaConfig(cfg);
+    }
+    return cfg;
+}
+
+// Safe curl invocation via fork + execvp (zero shell interpretation)
+static bool runCurl(const std::vector<std::string>& extraArgs, std::string& outBody) {
+    outBody.clear();
+    int pipefd[2];
+    if (pipe(pipefd) != 0) return false;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return false;
+    }
+    if (pid == 0) {
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        close(pipefd[1]);
+        FILE* dn = std::fopen("/dev/null", "w");
+        if (dn) {
+            dup2(fileno(dn), STDERR_FILENO);
+            std::fclose(dn);
+        }
+        std::vector<std::string> args = {
+            "curl", "-sS", "-L", "-f",
+            "--connect-timeout", "4",
+            "--max-time", "12"
+        };
+        args.insert(args.end(), extraArgs.begin(), extraArgs.end());
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        for (auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+        argv.push_back(nullptr);
+        execvp("curl", argv.data());
+        _exit(127);
+    }
+
+    close(pipefd[1]);
+    char buf[1024];
+    ssize_t n;
+    while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
+        outBody.append(buf, (size_t)n);
+        if (outBody.size() > 512 * 1024) break;
+    }
+    close(pipefd[0]);
+
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static bool hatenaFetchPosts(const HatenaConfig& cfg, const std::string& sortMode, std::vector<HatenaPost>& out) {
+    out.clear();
+    std::string url = cfg.serverUrl + "/api/posts.tsv?sort=" + sortMode + "&device=" + cfg.deviceId + "&limit=40";
+    std::string body;
+    if (!runCurl({ url }, body)) return false;
+
+    std::istringstream iss(body);
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (line.empty()) continue;
+        std::vector<std::string> cols;
+        std::stringstream ls(line);
+        std::string item;
+        while (std::getline(ls, item, '\t')) cols.push_back(item);
+        if (cols.size() < 9) continue;
+        try {
+            HatenaPost hp;
+            hp.id = std::stoi(cols[0]);
+            hp.title = cols[1];
+            hp.author = cols[2];
+            hp.frames = std::stoi(cols[3]);
+            hp.fps = std::stoi(cols[4]);
+            hp.paperDark = (std::stoi(cols[5]) != 0);
+            hp.stars = std::stoi(cols[6]);
+            hp.createdTs = std::stoll(cols[7]);
+            hp.isMine = (std::stoi(cols[8]) != 0);
+            out.push_back(std::move(hp));
+        } catch (...) {}
+    }
+    return true;
+}
+
+static bool hatenaDownloadFlp(const HatenaConfig& cfg, int postId, std::string& localPath) {
+    localPath = "/tmp/hatena_cache_" + std::to_string(postId) + ".flp";
+    struct stat st{};
+    if (stat(localPath.c_str(), &st) == 0 && st.st_size >= 18) return true;
+    std::string tmpPath = localPath + ".tmp";
+    std::string url = cfg.serverUrl + "/api/posts/" + std::to_string(postId) + "/file";
+    std::string dummy;
+    if (!runCurl({ "-o", tmpPath, url }, dummy)) {
+        std::remove(tmpPath.c_str());
+        return false;
+    }
+    if (std::rename(tmpPath.c_str(), localPath.c_str()) != 0) {
+        std::remove(tmpPath.c_str());
+        return false;
+    }
+    return true;
+}
+
+static bool hatenaUploadFlp(const HatenaConfig& cfg, const Project& proj, const std::string& title, std::string& outId) {
+    const std::string upPath = "/tmp/hatena_upload.flp";
+    if (!saveProjectFile(upPath, proj)) return false;
+    std::string body;
+    bool ok = runCurl({
+        "-X", "POST",
+        "-H", "X-Device-Id: " + cfg.deviceId,
+        "-H", "X-Author: " + cfg.nick,
+        "-H", "X-Title: " + title,
+        "--data-binary", "@" + upPath,
+        cfg.serverUrl + "/api/posts"
+    }, body);
+    std::remove(upPath.c_str());
+    if (!ok) return false;
+    size_t tab = body.find('\t');
+    if (body.rfind("OK\t", 0) == 0 && tab != std::string::npos) {
+        outId = trimWhitespace(body.substr(tab + 1));
+        return true;
+    }
+    return false;
+}
+
+static bool hatenaStarPost(const HatenaConfig& cfg, int postId, int& outStars, bool& hitLimit) {
+    hitLimit = false;
+    std::string body;
+    bool ok = runCurl({
+        "-X", "POST",
+        "-H", "X-Device-Id: " + cfg.deviceId,
+        cfg.serverUrl + "/api/posts/" + std::to_string(postId) + "/star"
+    }, body);
+    if (!ok) return false;
+    size_t tab = body.find('\t');
+    if (tab == std::string::npos) return false;
+    hitLimit = (body.rfind("LIMIT\t", 0) == 0);
+    try { outStars = std::stoi(trimWhitespace(body.substr(tab + 1))); } catch (...) { return false; }
+    return true;
+}
+
+static bool hatenaReportPost(const HatenaConfig& cfg, int postId) {
+    std::string body;
+    return runCurl({
+        "-X", "POST",
+        "-H", "X-Device-Id: " + cfg.deviceId,
+        cfg.serverUrl + "/api/posts/" + std::to_string(postId) + "/report"
+    }, body);
+}
+
+static bool hatenaDeletePost(const HatenaConfig& cfg, int postId) {
+    std::string body;
+    return runCurl({
+        "-X", "DELETE",
+        "-H", "X-Device-Id: " + cfg.deviceId,
+        cfg.serverUrl + "/api/posts/" + std::to_string(postId)
+    }, body);
+}
+
+static bool hatenaTestHealth(const HatenaConfig& cfg) {
+    std::string body;
+    return runCurl({ cfg.serverUrl + "/api/health" }, body) && trimWhitespace(body) == "ok";
+}
+
 struct GalleryItem {
     std::string filename;
     std::string fullPath;
@@ -881,11 +1124,30 @@ int main(int, char**) {
     std::vector<UndoEntry> undoStack;
     std::vector<UndoEntry> redoStack;
 
-    // Load/Gallery & Export modal states
+    // Load/Gallery, Export, Online Hatena, and Touch OSK modal states
     bool inGallery = false;
     bool inExportMenu = false;
+    bool inHatena = false;
+    bool inHatenaSetup = false;
     int exportSel = 0;
     std::vector<GalleryItem> galleryItems;
+
+    HatenaConfig hatenaCfg = loadHatenaConfig();
+    std::string hatenaSort = "new"; // "new", "top", "mine"
+    std::vector<HatenaPost> hatenaPosts;
+    int hatenaSel = 0;
+    int hatenaScroll = 0;
+    std::string hatenaStatusMsg;
+    Project hatenaPreviewProj;
+    bool hatenaHasPreview = false;
+    int hatenaPreviewFrame = 0;
+    Uint32 hatenaLastFrameMs = SDL_GetTicks();
+
+    // Touch On-Screen Keyboard (OSK) state
+    enum OskPurpose { OSK_NONE = 0, OSK_TITLE = 1, OSK_NICK = 2, OSK_SERVER = 3 };
+    OskPurpose oskPurpose = OSK_NONE;
+    std::string oskBuffer;
+    bool oskUpper = false;
     int gallerySel = 0;
     int galleryScroll = 0;
     Project galleryPreviewProj;
@@ -952,6 +1214,9 @@ int main(int, char**) {
     auto openGallery = [&]() {
         playing = false;
         inExportMenu = false;
+        inHatena = false;
+        inHatenaSetup = false;
+        oskPurpose = OSK_NONE;
         galleryItems = scanProjects();
         gallerySel = 0;
         galleryScroll = 0;
@@ -962,9 +1227,91 @@ int main(int, char**) {
     auto openExportMenu = [&]() {
         playing = false;
         inGallery = false;
+        inHatena = false;
+        inHatenaSetup = false;
+        oskPurpose = OSK_NONE;
         exportSel = proj.modeAnim && proj.frames.size() > 1 ? 1 : 0; // default to GIF for multi-frame anim, PNG otherwise
         inExportMenu = true;
         canvasDirty = true;
+    };
+
+    auto refreshHatenaPreview = [&]() {
+        hatenaHasPreview = false;
+        hatenaPreviewFrame = 0;
+        if (hatenaPosts.empty()) { canvasDirty = true; return; }
+        hatenaSel = std::clamp(hatenaSel, 0, (int)hatenaPosts.size() - 1);
+        if (hatenaSel < hatenaScroll) hatenaScroll = hatenaSel;
+        if (hatenaSel >= hatenaScroll + 5) hatenaScroll = hatenaSel - 4;
+        hatenaScroll = std::clamp(hatenaScroll, 0, std::max(0, (int)hatenaPosts.size() - 5));
+        std::string cachedPath;
+        if (hatenaDownloadFlp(hatenaCfg, hatenaPosts[hatenaSel].id, cachedPath) &&
+            loadProjectFile(cachedPath, hatenaPreviewProj)) {
+            hatenaHasPreview = true;
+            hatenaLastFrameMs = SDL_GetTicks();
+        }
+        canvasDirty = true;
+    };
+
+    auto refreshHatenaList = [&](const std::string& sortMode) {
+        hatenaSort = sortMode;
+        hatenaStatusMsg = "Loading...";
+        if (hatenaFetchPosts(hatenaCfg, hatenaSort, hatenaPosts)) {
+            hatenaSel = 0;
+            hatenaScroll = 0;
+            hatenaStatusMsg = hatenaPosts.empty() ? "No Flipnotes yet - tap Upload!" : "";
+            refreshHatenaPreview();
+        } else {
+            hatenaPosts.clear();
+            hatenaHasPreview = false;
+            hatenaStatusMsg = "Cannot reach server (tap Setup to set URL)";
+            canvasDirty = true;
+        }
+    };
+
+    auto openHatena = [&]() {
+        playing = false;
+        inGallery = false;
+        inExportMenu = false;
+        inHatenaSetup = false;
+        oskPurpose = OSK_NONE;
+        inHatena = true;
+        hatenaCfg = loadHatenaConfig();
+        refreshHatenaList(hatenaSort);
+    };
+
+    auto openOsk = [&](OskPurpose purpose, const std::string& initial) {
+        oskPurpose = purpose;
+        oskBuffer = initial;
+        oskUpper = false;
+    };
+
+    auto commitOsk = [&]() {
+        std::string val = trimWhitespace(oskBuffer);
+        OskPurpose p = oskPurpose;
+        oskPurpose = OSK_NONE;
+        if (p == OSK_TITLE) {
+            if (val.empty()) val = "Untitled";
+            std::string newId;
+            if (hatenaUploadFlp(hatenaCfg, proj, val, newId)) {
+                setToast("Uploaded! ID #" + newId);
+                refreshHatenaList("new");
+            } else {
+                setToast("Upload failed! Check Server URL");
+            }
+        } else if (p == OSK_NICK) {
+            if (!val.empty()) {
+                hatenaCfg.nick = val.substr(0, 20);
+                saveHatenaConfig(hatenaCfg);
+                setToast("Nick saved: " + hatenaCfg.nick);
+            }
+        } else if (p == OSK_SERVER) {
+            if (!val.empty()) {
+                while (!val.empty() && val.back() == '/') val.pop_back();
+                hatenaCfg.serverUrl = val;
+                saveHatenaConfig(hatenaCfg);
+                setToast("Server URL saved");
+            }
+        }
     };
 
     auto doSaveProject = [&]() {
@@ -1002,15 +1349,37 @@ int main(int, char**) {
     const SDL_Rect canvasRect{ 64, 48, 512, 384 };
 
     // Top bar
-    const SDL_Rect btnModePaint{ 6, 6, 66, 34 };
-    const SDL_Rect btnModeAnim{ 76, 6, 66, 34 };
-    const SDL_Rect btnPaper{ 150, 6, 70, 34 };
-    const SDL_Rect btnOnionOrGrid{ 226, 6, 76, 34 };
-    const SDL_Rect btnClear{ 310, 6, 62, 34 };
-    const SDL_Rect btnNew{ 378, 6, 56, 34 };
-    const SDL_Rect btnLoad{ 440, 6, 62, 34 };
-    const SDL_Rect btnSave{ 508, 6, 60, 34 };
-    const SDL_Rect btnExp{ 574, 6, 60, 34 };
+    const SDL_Rect btnModePaint{ 6, 6, 58, 34 };
+    const SDL_Rect btnModeAnim{ 68, 6, 54, 34 };
+    const SDL_Rect btnPaper{ 126, 6, 52, 34 };
+    const SDL_Rect btnOnionOrGrid{ 182, 6, 64, 34 };
+    const SDL_Rect btnClear{ 250, 6, 48, 34 };
+    const SDL_Rect btnNew{ 302, 6, 50, 34 };
+    const SDL_Rect btnLoad{ 356, 6, 56, 34 };
+    const SDL_Rect btnSave{ 416, 6, 56, 34 };
+    const SDL_Rect btnExp{ 476, 6, 52, 34 };
+    const SDL_Rect btnOnline{ 534, 6, 100, 34 };
+
+    // Hatena Online screen buttons
+    const SDL_Rect btnHatBack{ 10, 8, 68, 34 };
+    const SDL_Rect btnHatNew{ 84, 8, 62, 34 };
+    const SDL_Rect btnHatTop{ 150, 8, 62, 34 };
+    const SDL_Rect btnHatMine{ 216, 8, 68, 34 };
+    const SDL_Rect btnHatRef{ 290, 8, 76, 34 };
+    const SDL_Rect btnHatUp{ 372, 8, 126, 34 };
+    const SDL_Rect btnHatSetup{ 504, 8, 126, 34 };
+
+    const SDL_Rect btnHatStar{ 10, 48, 108, 32 };
+    const SDL_Rect btnHatRemix{ 124, 48, 120, 32 };
+    const SDL_Rect btnHatReport{ 250, 48, 86, 32 };
+    const SDL_Rect btnHatDel{ 342, 48, 70, 32 };
+    const SDL_Rect btnHatPgUp{ 476, 48, 74, 32 };
+    const SDL_Rect btnHatPgDn{ 556, 48, 74, 32 };
+
+    const SDL_Rect btnSetupServer{ 24, 72, 592, 88 };
+    const SDL_Rect btnSetupNick{ 24, 174, 592, 88 };
+    const SDL_Rect btnSetupTest{ 24, 282, 290, 52 };
+    const SDL_Rect btnSetupDone{ 326, 282, 290, 52 };
 
     // Left rail: tools + undo/redo
     const SDL_Rect btnTools[5] = {
@@ -1092,6 +1461,138 @@ int main(int, char**) {
 
     auto handlePointerDown = [&](int tx, int ty) {
         SDL_Point p{ tx, ty };
+
+        // Touch On-Screen Keyboard (OSK) modal takes priority
+        if (oskPurpose != OSK_NONE) {
+            static const char* ROWS_LO[4] = {
+                "1234567890",
+                "qwertyuiop",
+                "asdfghjkl:",
+                "zxcvbnm./-"
+            };
+            static const char* ROWS_HI[4] = {
+                "1234567890",
+                "QWERTYUIOP",
+                "ASDFGHJKL_",
+                "ZXCVBNM./-"
+            };
+            const char** rows = oskUpper ? ROWS_HI : ROWS_LO;
+            for (int r = 0; r < 4; ++r) {
+                for (int c = 0; c < 10; ++c) {
+                    SDL_Rect kr{ 16 + c * 61, 134 + r * 58, 57, 52 };
+                    if (SDL_PointInRect(&p, &kr)) {
+                        size_t maxLen = (oskPurpose == OSK_SERVER) ? 64 : ((oskPurpose == OSK_NICK) ? 20 : 32);
+                        if (oskBuffer.size() < maxLen) oskBuffer.push_back(rows[r][c]);
+                        return;
+                    }
+                }
+            }
+            SDL_Rect btnShift{ 16, 372, 92, 48 };
+            SDL_Rect btnSpace{ 114, 372, 174, 48 };
+            SDL_Rect btnBksp{ 294, 372, 102, 48 };
+            SDL_Rect btnCancel{ 402, 372, 106, 48 };
+            SDL_Rect btnOk{ 514, 372, 110, 48 };
+            if (SDL_PointInRect(&p, &btnShift)) { oskUpper = !oskUpper; return; }
+            if (SDL_PointInRect(&p, &btnSpace)) {
+                size_t maxLen = (oskPurpose == OSK_SERVER) ? 64 : ((oskPurpose == OSK_NICK) ? 20 : 32);
+                if (oskPurpose != OSK_SERVER && oskBuffer.size() < maxLen) oskBuffer.push_back(' ');
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnBksp)) {
+                if (!oskBuffer.empty()) oskBuffer.pop_back();
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnCancel)) { oskPurpose = OSK_NONE; return; }
+            if (SDL_PointInRect(&p, &btnOk)) { commitOsk(); return; }
+            return;
+        }
+
+        if (inHatenaSetup) {
+            if (SDL_PointInRect(&p, &btnGalBack) || SDL_PointInRect(&p, &btnSetupDone)) {
+                inHatenaSetup = false;
+                refreshHatenaList(hatenaSort);
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnSetupServer)) { openOsk(OSK_SERVER, hatenaCfg.serverUrl); return; }
+            if (SDL_PointInRect(&p, &btnSetupNick)) { openOsk(OSK_NICK, hatenaCfg.nick); return; }
+            if (SDL_PointInRect(&p, &btnSetupTest)) {
+                if (hatenaTestHealth(hatenaCfg)) setToast("Connected OK: " + hatenaCfg.serverUrl);
+                else setToast("Connection failed: " + hatenaCfg.serverUrl);
+                return;
+            }
+            return;
+        }
+
+        if (inHatena) {
+            if (SDL_PointInRect(&p, &btnHatBack)) { inHatena = false; canvasDirty = true; return; }
+            if (SDL_PointInRect(&p, &btnHatNew)) { refreshHatenaList("new"); return; }
+            if (SDL_PointInRect(&p, &btnHatTop)) { refreshHatenaList("top"); return; }
+            if (SDL_PointInRect(&p, &btnHatMine)) { refreshHatenaList("mine"); return; }
+            if (SDL_PointInRect(&p, &btnHatRef)) { refreshHatenaList(hatenaSort); return; }
+            if (SDL_PointInRect(&p, &btnHatUp)) { openOsk(OSK_TITLE, "My Flipnote"); return; }
+            if (SDL_PointInRect(&p, &btnHatSetup)) { inHatenaSetup = true; return; }
+            if (SDL_PointInRect(&p, &btnHatPgUp)) { hatenaSel--; refreshHatenaPreview(); return; }
+            if (SDL_PointInRect(&p, &btnHatPgDn)) { hatenaSel++; refreshHatenaPreview(); return; }
+
+            if (!hatenaPosts.empty()) {
+                HatenaPost& hp = hatenaPosts[hatenaSel];
+                if (SDL_PointInRect(&p, &btnHatStar)) {
+                    int ns = hp.stars; bool lim = false;
+                    if (hatenaStarPost(hatenaCfg, hp.id, ns, lim)) {
+                        hp.stars = ns;
+                        setToast(lim ? "Max 10 stars given to this Flipnote!" : ("Starred! Total: " + std::to_string(ns)));
+                    } else {
+                        setToast("Star failed (offline?)");
+                    }
+                    return;
+                }
+                if (SDL_PointInRect(&p, &btnHatRemix)) {
+                    std::string cachedPath;
+                    if (hatenaDownloadFlp(hatenaCfg, hp.id, cachedPath)) {
+                        Project loaded;
+                        if (loadProjectFile(cachedPath, loaded)) {
+                            std::string saveAs = std::string(PROJECTS_DIR) + "/hatena_" + std::to_string(hp.id) + ".flp";
+                            saveProjectFile(saveAs, loaded);
+                            proj = std::move(loaded);
+                            curFrame = 0;
+                            undoStack.clear();
+                            redoStack.clear();
+                            activeProjectName = "hatena_" + std::to_string(hp.id) + ".flp";
+                            inHatena = false;
+                            canvasDirty = true;
+                            setToast("Opened for remix: " + hp.title);
+                        }
+                    } else {
+                        setToast("Download failed!");
+                    }
+                    return;
+                }
+                if (SDL_PointInRect(&p, &btnHatReport)) {
+                    if (hatenaReportPost(hatenaCfg, hp.id)) setToast("Reported #" + std::to_string(hp.id));
+                    else setToast("Report failed");
+                    return;
+                }
+                if (SDL_PointInRect(&p, &btnHatDel) && hp.isMine) {
+                    if (hatenaDeletePost(hatenaCfg, hp.id)) {
+                        setToast("Deleted #" + std::to_string(hp.id));
+                        refreshHatenaList(hatenaSort);
+                    } else {
+                        setToast("Delete failed");
+                    }
+                    return;
+                }
+            }
+            for (int r = 0; r < 5; ++r) {
+                SDL_Rect rowR{ 10, 88 + r * 70, 620, 64 };
+                int idx = hatenaScroll + r;
+                if (idx < (int)hatenaPosts.size() && SDL_PointInRect(&p, &rowR)) {
+                    hatenaSel = idx;
+                    refreshHatenaPreview();
+                    return;
+                }
+            }
+            return;
+        }
 
         if (inExportMenu) {
             if (SDL_PointInRect(&p, &btnGalBack)) {
@@ -1264,6 +1765,7 @@ int main(int, char**) {
         if (SDL_PointInRect(&p, &btnLoad)) { openGallery(); return; }
         if (SDL_PointInRect(&p, &btnSave)) { doSaveProject(); return; }
         if (SDL_PointInRect(&p, &btnExp)) { openExportMenu(); return; }
+        if (SDL_PointInRect(&p, &btnOnline)) { openHatena(); return; }
 
         // Left rail: tools & undo/redo
         for (int i = 0; i < 5; ++i) {
@@ -1403,7 +1905,7 @@ int main(int, char**) {
     };
 
     auto handlePointerMove = [&](int tx, int ty) {
-        if (!drawing || inGallery || inExportMenu) return;
+        if (!drawing || inGallery || inExportMenu || inHatena || inHatenaSetup || oskPurpose != OSK_NONE) return;
         int cx = 0, cy = 0;
         screenToCanvasClamped(tx, ty, cx, cy);
         if (tool == TOOL_PEN || tool == TOOL_ERASER) {
@@ -1453,7 +1955,15 @@ int main(int, char**) {
                         running = false;
                         break;
                     case SDL_CONTROLLER_BUTTON_B:
-                        if (inExportMenu) {
+                        if (oskPurpose != OSK_NONE) {
+                            oskPurpose = OSK_NONE;
+                        } else if (inHatenaSetup) {
+                            inHatenaSetup = false;
+                            refreshHatenaList(hatenaSort);
+                        } else if (inHatena) {
+                            inHatena = false;
+                            canvasDirty = true;
+                        } else if (inExportMenu) {
                             inExportMenu = false;
                             canvasDirty = true;
                         } else if (inGallery) {
@@ -1462,13 +1972,20 @@ int main(int, char**) {
                         }
                         break;
                     case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:
-                        if (!inGallery && !inExportMenu) doUndo();
+                        if (!inGallery && !inExportMenu && !inHatena && oskPurpose == OSK_NONE) doUndo();
                         break;
                     case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER:
-                        if (!inGallery && !inExportMenu) doRedo();
+                        if (!inGallery && !inExportMenu && !inHatena && oskPurpose == OSK_NONE) doRedo();
                         break;
                     case SDL_CONTROLLER_BUTTON_Y:
-                        if (!inGallery && !inExportMenu) {
+                        if (inHatena && !inHatenaSetup && oskPurpose == OSK_NONE && !hatenaPosts.empty()) {
+                            HatenaPost& hp = hatenaPosts[hatenaSel];
+                            int ns = hp.stars; bool lim = false;
+                            if (hatenaStarPost(hatenaCfg, hp.id, ns, lim)) {
+                                hp.stars = ns;
+                                setToast(lim ? "Max 10 stars given!" : ("Starred! Total: " + std::to_string(ns)));
+                            }
+                        } else if (!inGallery && !inExportMenu && !inHatena && oskPurpose == OSK_NONE) {
                             if (tool == TOOL_ERASER) {
                                 tool = prevNonEraserTool;
                                 setToast(std::string("Tool: ") + TOOL_LABELS[(int)tool]);
@@ -1480,7 +1997,7 @@ int main(int, char**) {
                         }
                         break;
                     case SDL_CONTROLLER_BUTTON_X:
-                        if (!inGallery && !inExportMenu) {
+                        if (!inGallery && !inExportMenu && !inHatena && oskPurpose == OSK_NONE) {
                             if (proj.modeAnim) {
                                 onionSkin = !onionSkin;
                                 setToast(onionSkin ? "Onion Skin: ON" : "Onion Skin: OFF");
@@ -1492,7 +2009,23 @@ int main(int, char**) {
                         }
                         break;
                     case SDL_CONTROLLER_BUTTON_A:
-                        if (inExportMenu) {
+                        if (oskPurpose != OSK_NONE) {
+                            commitOsk();
+                        } else if (inHatena && !inHatenaSetup && !hatenaPosts.empty()) {
+                            HatenaPost& hp = hatenaPosts[hatenaSel];
+                            std::string cachedPath;
+                            if (hatenaDownloadFlp(hatenaCfg, hp.id, cachedPath)) {
+                                Project loaded;
+                                if (loadProjectFile(cachedPath, loaded)) {
+                                    saveProjectFile(std::string(PROJECTS_DIR) + "/hatena_" + std::to_string(hp.id) + ".flp", loaded);
+                                    proj = std::move(loaded);
+                                    curFrame = 0; undoStack.clear(); redoStack.clear();
+                                    activeProjectName = "hatena_" + std::to_string(hp.id) + ".flp";
+                                    inHatena = false; canvasDirty = true;
+                                    setToast("Opened for remix: " + hp.title);
+                                }
+                            }
+                        } else if (inExportMenu) {
                             runExportFormat(exportSel);
                         } else if (inGallery) {
                             if (!galleryItems.empty()) {
@@ -1508,63 +2041,69 @@ int main(int, char**) {
                                     setToast("Loaded: " + activeProjectName);
                                 }
                             }
-                        } else if (proj.modeAnim) {
+                        } else if (!inHatena && proj.modeAnim) {
                             playing = !playing;
                             lastPlayStepMs = SDL_GetTicks();
                             canvasDirty = true;
                         }
                         break;
                     case SDL_CONTROLLER_BUTTON_BACK:
-                        if (!inGallery && !inExportMenu) {
+                        if (!inGallery && !inExportMenu && !inHatena && oskPurpose == OSK_NONE) {
                             doSaveProject();
                             runExportFormat(0); // quick PNG export
                         }
                         break;
                     case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
-                        if (!inGallery && !inExportMenu && proj.modeAnim && playing) {
+                        if (!inGallery && !inExportMenu && !inHatena && oskPurpose == OSK_NONE && proj.modeAnim && playing) {
                             if (proj.fpsIdx > 0) proj.fpsIdx--;
                             setToast("Speed: " + std::to_string(FPS_OPTIONS[proj.fpsIdx]) + " FPS");
-                        } else if (!inGallery && !inExportMenu && proj.modeAnim) {
+                        } else if (!inGallery && !inExportMenu && !inHatena && oskPurpose == OSK_NONE && proj.modeAnim) {
                             curFrame = (curFrame - 1 + (int)proj.frames.size()) % (int)proj.frames.size();
                             canvasDirty = true;
-                        } else if (!inGallery && !inExportMenu) {
+                        } else if (!inGallery && !inExportMenu && !inHatena && oskPurpose == OSK_NONE) {
                             curInk = (uint8_t)((curInk + 2) % 4 + 1);
                         }
                         break;
                     case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
-                        if (!inGallery && !inExportMenu && proj.modeAnim && playing) {
+                        if (!inGallery && !inExportMenu && !inHatena && oskPurpose == OSK_NONE && proj.modeAnim && playing) {
                             if (proj.fpsIdx < NUM_FPS - 1) proj.fpsIdx++;
                             setToast("Speed: " + std::to_string(FPS_OPTIONS[proj.fpsIdx]) + " FPS");
-                        } else if (!inGallery && !inExportMenu && proj.modeAnim) {
+                        } else if (!inGallery && !inExportMenu && !inHatena && oskPurpose == OSK_NONE && proj.modeAnim) {
                             curFrame = (curFrame + 1) % (int)proj.frames.size();
                             canvasDirty = true;
-                        } else if (!inGallery && !inExportMenu) {
+                        } else if (!inGallery && !inExportMenu && !inHatena && oskPurpose == OSK_NONE) {
                             curInk = (uint8_t)((curInk % 4) + 1);
                         }
                         break;
                     case SDL_CONTROLLER_BUTTON_DPAD_UP:
-                        if (inExportMenu) {
+                        if (inHatena && !inHatenaSetup && oskPurpose == OSK_NONE) {
+                            hatenaSel--;
+                            refreshHatenaPreview();
+                        } else if (inExportMenu) {
                             exportSel = (exportSel + 3) % 4;
                         } else if (inGallery) {
                             gallerySel--;
                             refreshGalleryPreview();
-                        } else if (proj.modeAnim && playing) {
+                        } else if (!inHatena && oskPurpose == OSK_NONE && proj.modeAnim && playing) {
                             if (proj.fpsIdx < NUM_FPS - 1) proj.fpsIdx++;
                             setToast("Speed: " + std::to_string(FPS_OPTIONS[proj.fpsIdx]) + " FPS");
-                        } else {
+                        } else if (!inHatena && oskPurpose == OSK_NONE) {
                             sizeIdx = std::min(3, sizeIdx + 1);
                         }
                         break;
                     case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
-                        if (inExportMenu) {
+                        if (inHatena && !inHatenaSetup && oskPurpose == OSK_NONE) {
+                            hatenaSel++;
+                            refreshHatenaPreview();
+                        } else if (inExportMenu) {
                             exportSel = (exportSel + 1) % 4;
                         } else if (inGallery) {
                             gallerySel++;
                             refreshGalleryPreview();
-                        } else if (proj.modeAnim && playing) {
+                        } else if (!inHatena && oskPurpose == OSK_NONE && proj.modeAnim && playing) {
                             if (proj.fpsIdx > 0) proj.fpsIdx--;
                             setToast("Speed: " + std::to_string(FPS_OPTIONS[proj.fpsIdx]) + " FPS");
-                        } else {
+                        } else if (!inHatena && oskPurpose == OSK_NONE) {
                             sizeIdx = std::max(0, sizeIdx - 1);
                         }
                         break;
@@ -1598,7 +2137,14 @@ int main(int, char**) {
         }
 
         Uint32 now = SDL_GetTicks();
-        if (playing && proj.modeAnim && proj.frames.size() > 1 && !inGallery) {
+        if (inHatena && hatenaHasPreview && hatenaPreviewProj.frames.size() > 1) {
+            Uint32 stepMs = (Uint32)(1000 / FPS_OPTIONS[hatenaPreviewProj.fpsIdx]);
+            if (now - hatenaLastFrameMs >= stepMs) {
+                hatenaLastFrameMs = now;
+                hatenaPreviewFrame = (hatenaPreviewFrame + 1) % (int)hatenaPreviewProj.frames.size();
+                canvasDirty = true;
+            }
+        } else if (playing && proj.modeAnim && proj.frames.size() > 1 && !inGallery && !inExportMenu && !inHatena) {
             Uint32 stepMs = (Uint32)(1000 / FPS_OPTIONS[proj.fpsIdx]);
             if (now - lastPlayStepMs >= stepMs) {
                 lastPlayStepMs = now;
@@ -1612,7 +2158,10 @@ int main(int, char**) {
             canvasDirty = false;
             const FrameData* shapePrev = (drawing && (tool == TOOL_LINE || tool == TOOL_RECT)) ? &shapePreviewFrame : nullptr;
 
-            if (inGallery && galleryHasPreview) {
+            if (inHatena && hatenaHasPreview && !hatenaPreviewProj.frames.empty()) {
+                int hf = std::clamp(hatenaPreviewFrame, 0, (int)hatenaPreviewProj.frames.size() - 1);
+                renderFrameToPixels(topPixels, hatenaPreviewProj.frames[hf], nullptr, hatenaPreviewProj.paperDark, false, nullptr);
+            } else if (inGallery && galleryHasPreview) {
                 renderFrameToPixels(topPixels, galleryPreviewProj.frames[0], nullptr, galleryPreviewProj.paperDark, false, nullptr);
             } else {
                 renderFrameToPixels(topPixels, proj.frames[curFrame], nullptr, proj.paperDark, false, shapePrev);
@@ -1650,7 +2199,14 @@ int main(int, char**) {
         drawText(topRen, fontBig, "RGDS Flipnote", 46, 8, white);
 
         std::ostringstream sMode;
-        if (inExportMenu) {
+        if (inHatena) {
+            if (!hatenaPosts.empty() && hatenaHasPreview) {
+                const HatenaPost& hp = hatenaPosts[hatenaSel];
+                sMode << "HATENA  * " << hp.stars << " | " << hp.frames << "f " << hp.fps << "fps";
+            } else {
+                sMode << "HATENA ONLINE";
+            }
+        } else if (inExportMenu) {
             sMode << "EXPORT FORMAT";
         } else if (inGallery) {
             sMode << "GALLERY PREVIEW";
@@ -1690,6 +2246,11 @@ int main(int, char**) {
         // Bottom status / toast bar on top screen
         if (now < toastUntilMs && !toastText.empty()) {
             drawText(topRen, fontMed, toastText, 24, 452, green);
+        } else if (inHatena && !hatenaPosts.empty()) {
+            const HatenaPost& hp = hatenaPosts[hatenaSel];
+            std::ostringstream sInfo;
+            sInfo << hp.title << "   by " << hp.author << "   |   A: Remix   Y: Star   B: Back";
+            drawText(topRen, fontSmall, sInfo.str(), 20, 454, amber);
         } else {
             drawText(topRen, fontSmall, "L:Undo  R:Redo  Y:Eraser  X:Onion/Grid  A:Play  SEL:Save  START:Exit", 20, 454, gray);
         }
@@ -1700,7 +2261,111 @@ int main(int, char**) {
             SDL_SetRenderDrawColor(botRen, 28, 26, 34, 255);
             SDL_RenderClear(botRen);
 
-            if (inExportMenu) {
+            SDL_Color hatenaBlue{ 43, 122, 228, 255 };
+
+            if (oskPurpose != OSK_NONE) {
+                const char* oskHdr = (oskPurpose == OSK_TITLE) ? "Enter Flipnote Title (Upload)"
+                    : ((oskPurpose == OSK_NICK) ? "Enter Your Nickname" : "Enter Hatena Server URL");
+                drawText(botRen, fontBig, oskHdr, 20, 14, orange);
+
+                SDL_Rect inpBox{ 16, 54, 608, 56 };
+                SDL_SetRenderDrawColor(botRen, 18, 18, 26, 255);
+                SDL_RenderFillRect(botRen, &inpBox);
+                SDL_SetRenderDrawColor(botRen, orange.r, orange.g, orange.b, 255);
+                SDL_RenderDrawRect(botRen, &inpBox);
+                drawText(botRen, fontBig, oskBuffer + "_", 28, 68, white);
+
+                static const char* ROWS_LO[4] = {
+                    "1234567890",
+                    "qwertyuiop",
+                    "asdfghjkl:",
+                    "zxcvbnm./-"
+                };
+                static const char* ROWS_HI[4] = {
+                    "1234567890",
+                    "QWERTYUIOP",
+                    "ASDFGHJKL_",
+                    "ZXCVBNM./-"
+                };
+                const char** rows = oskUpper ? ROWS_HI : ROWS_LO;
+                for (int r = 0; r < 4; ++r) {
+                    for (int c = 0; c < 10; ++c) {
+                        SDL_Rect kr{ 16 + c * 61, 134 + r * 58, 57, 52 };
+                        drawFlipButton(botRen, fontBig, kr, std::string(1, rows[r][c]), false);
+                    }
+                }
+                drawFlipButton(botRen, fontMed, { 16, 372, 92, 48 }, oskUpper ? "SHIFT*" : "Shift", oskUpper);
+                drawFlipButton(botRen, fontMed, { 114, 372, 174, 48 }, "Space", false, oskPurpose != OSK_SERVER);
+                drawFlipButton(botRen, fontMed, { 294, 372, 102, 48 }, "Del", false);
+                drawFlipButton(botRen, fontMed, { 402, 372, 106, 48 }, "Cancel", false);
+                drawFlipButton(botRen, fontMed, { 514, 372, 110, 48 }, oskPurpose == OSK_TITLE ? "Send!" : "OK", true, true, green);
+                drawText(botRen, fontSmall, "Tap keys to type  |  A: Confirm  |  B: Cancel", 20, 444, gray);
+            } else if (inHatenaSetup) {
+                drawFlipButton(botRen, fontMed, btnGalBack, "Back", false);
+                drawText(botRen, fontBig, "Hatena Server Setup", 124, 17, white);
+
+                auto drawCfgCard = [&](SDL_Rect r, const char* lbl, const std::string& val, SDL_Color accent) {
+                    SDL_SetRenderDrawColor(botRen, 38, 38, 50, 255);
+                    SDL_RenderFillRect(botRen, &r);
+                    SDL_SetRenderDrawColor(botRen, accent.r, accent.g, accent.b, 255);
+                    SDL_RenderDrawRect(botRen, &r);
+                    drawText(botRen, fontSmall, lbl, r.x + 16, r.y + 12, accent);
+                    drawText(botRen, fontBig, val, r.x + 16, r.y + 42, white);
+                };
+                drawCfgCard(btnSetupServer, "Server URL (tap to edit)", hatenaCfg.serverUrl, hatenaBlue);
+                drawCfgCard(btnSetupNick, "Your Nickname (tap to edit)", hatenaCfg.nick, amber);
+                drawFlipButton(botRen, fontMed, btnSetupTest, "Test Connection", true, true, hatenaBlue);
+                drawFlipButton(botRen, fontMed, btnSetupDone, "Save & Browse", true, true, green);
+                drawText(botRen, fontSmall, "Device ID: " + hatenaCfg.deviceId + "  (saved in hatena.conf)", 24, 362, gray);
+            } else if (inHatena) {
+                drawFlipButton(botRen, fontSmall, btnHatBack, "Back", false);
+                drawFlipButton(botRen, fontSmall, btnHatNew, "New", hatenaSort == "new", true, hatenaBlue);
+                drawFlipButton(botRen, fontSmall, btnHatTop, "Top *", hatenaSort == "top", true, hatenaBlue);
+                drawFlipButton(botRen, fontSmall, btnHatMine, "Mine", hatenaSort == "mine", true, hatenaBlue);
+                drawFlipButton(botRen, fontSmall, btnHatRef, "Reload", false);
+                drawFlipButton(botRen, fontSmall, btnHatUp, "+ Upload", true, true, green);
+                drawFlipButton(botRen, fontSmall, btnHatSetup, "Setup", false);
+
+                bool hasPost = !hatenaPosts.empty();
+                bool isMine = hasPost && hatenaPosts[hatenaSel].isMine;
+                drawFlipButton(botRen, fontSmall, btnHatStar, "* Star", hasPost, hasPost, SDL_Color{185, 130, 28, 255});
+                drawFlipButton(botRen, fontSmall, btnHatRemix, "Open / Remix", hasPost, hasPost, hatenaBlue);
+                drawFlipButton(botRen, fontSmall, btnHatReport, "Report", false, hasPost);
+                drawFlipButton(botRen, fontSmall, btnHatDel, "Del", false, isMine);
+                drawFlipButton(botRen, fontSmall, btnHatPgUp, "Up", false, hasPost);
+                drawFlipButton(botRen, fontSmall, btnHatPgDn, "Down", false, hasPost);
+
+                if (hatenaPosts.empty()) {
+                    drawText(botRen, fontMed, hatenaStatusMsg.empty() ? "No Flipnotes found." : hatenaStatusMsg, 24, 210, amber);
+                    drawText(botRen, fontSmall, "Server: " + hatenaCfg.serverUrl, 24, 248, gray);
+                    drawText(botRen, fontSmall, "Tap Setup to enter your Proxmox / Cloudflare server URL.", 24, 276, gray);
+                } else {
+                    for (int r = 0; r < 5; ++r) {
+                        int idx = hatenaScroll + r;
+                        if (idx >= (int)hatenaPosts.size()) break;
+                        const HatenaPost& hp = hatenaPosts[idx];
+                        bool isSel = (idx == hatenaSel);
+                        SDL_Rect rowR{ 10, 88 + r * 70, 620, 64 };
+                        SDL_SetRenderDrawColor(botRen, isSel ? 46 : 36, isSel ? 50 : 36, isSel ? 72 : 46, 255);
+                        SDL_RenderFillRect(botRen, &rowR);
+                        SDL_SetRenderDrawColor(botRen, isSel ? hatenaBlue.r : 68, isSel ? hatenaBlue.g : 68, isSel ? hatenaBlue.b : 84, 255);
+                        SDL_RenderDrawRect(botRen, &rowR);
+
+                        drawText(botRen, fontMed, hp.title, rowR.x + 14, rowR.y + 10, isSel ? white : gray);
+                        std::string starStr = "* " + std::to_string(hp.stars);
+                        int sw = 0, sh = 0;
+                        if (fontMed) TTF_SizeUTF8(fontMed, starStr.c_str(), &sw, &sh);
+                        drawText(botRen, fontMed, starStr, rowR.x + rowR.w - 16 - sw, rowR.y + 10, amber);
+
+                        std::ostringstream sub;
+                        sub << "by " << hp.author << "   |   " << hp.frames << "f @ " << hp.fps << " FPS";
+                        if (hp.isMine) sub << "   [MINE]";
+                        drawText(botRen, fontSmall, sub.str(), rowR.x + 14, rowR.y + 38, isSel ? amber : gray);
+                    }
+                }
+                std::string foot = "Nick: " + hatenaCfg.nick + "  |  " + hatenaCfg.serverUrl;
+                drawText(botRen, fontTiny, foot, 14, 452, gray);
+            } else if (inExportMenu) {
                 drawFlipButton(botRen, fontMed, btnGalBack, "Back", false);
                 drawText(botRen, fontBig, "Export Format", 124, 17, white);
 
@@ -1776,15 +2441,16 @@ int main(int, char**) {
                 // Top bar
                 drawFlipButton(botRen, fontSmall, btnModePaint, "Paint", !proj.modeAnim);
                 drawFlipButton(botRen, fontSmall, btnModeAnim, "Anim", proj.modeAnim);
-                drawFlipButton(botRen, fontSmall, btnPaper, proj.paperDark ? "Blk BG" : "Wht BG", false);
+                drawFlipButton(botRen, fontSmall, btnPaper, proj.paperDark ? "Blk" : "Wht", false);
                 drawFlipButton(botRen, fontSmall, btnOnionOrGrid,
                                proj.modeAnim ? "Onion" : "Grid",
                                proj.modeAnim ? onionSkin : showGrid, true, green);
-                drawFlipButton(botRen, fontSmall, btnClear, "Clear", false);
+                drawFlipButton(botRen, fontSmall, btnClear, "Clr", false);
                 drawFlipButton(botRen, fontSmall, btnNew, "New", false);
                 drawFlipButton(botRen, fontSmall, btnLoad, "Load", false);
                 drawFlipButton(botRen, fontSmall, btnSave, "Save", false);
                 drawFlipButton(botRen, fontSmall, btnExp, "Exp", inExportMenu);
+                drawFlipButton(botRen, fontSmall, btnOnline, "Online", true, true, hatenaBlue);
 
                 // Left rail: Tools & Undo/Redo
                 for (int i = 0; i < 5; ++i) {

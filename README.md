@@ -21,6 +21,11 @@ A lightweight, native C++/SDL2 **Flipnote Studio–style paint & frame-by-frame 
   - **4 classic inks:** Black/White, Red, Blue, Green.
   - **4 brush sizes** (`1 / 3 / 7 / 13 px`) and **4 live dithering patterns:** Solid, 50% Checkerboard, 25% Dots, and Diagonal Stripes — all working with **Pen, Line, Rect, and Flood Fill**!
   - **24-step Undo / Redo** stack.
+- **Online Sharing ("Hatena" Mode — Self-Hosted on Proxmox / Docker):**
+  - Tap **`Online`** right in the top bar to browse community Flipnotes (**New**, **Top ★**, **Mine**) with **live top-screen animation playback**!
+  - One-tap **Upload**, **★ Star** (up to 10 stars per Flipnote), **Open / Remix** (downloads directly into your `projects/`), **Report**, and built-in **Touch On-Screen Keyboard** to enter titles, nickname, and server URL (`hatena.conf`).
+  - Uses stock BananaOS `/usr/bin/curl` (full HTTPS/TLS support, zero extra library dependencies).
+  - Includes a ready-to-deploy self-hosted server in [`server/`](server/README.md) (FastAPI + SQLite + Docker Compose + native Proxmox Debian/Ubuntu LXC installer + live HTML5 Canvas Web Gallery & `/admin` moderation panel).
 - **Save, Gallery & Multi-Format Export (`Exp`):**
   - Compact RLE-compressed `.flp` project format saved to `/data/store/apps/rgds-flipnote/projects/` with built-in **Load** gallery + top-screen preview.
   - Dedicated **`Exp`** menu exporting straight to `/data/screenshots/` in 4 formats (all dependency-free):

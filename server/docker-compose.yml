@@ -1,0 +1,14 @@
+services:
+  rgds-hatena:
+    build: .
+    container_name: rgds-hatena
+    restart: unless-stopped
+    ports:
+      - "8088:8088"
+    environment:
+      - HATENA_DATA_DIR=/app/data
+      - ADMIN_KEY=${ADMIN_KEY:-change-this-secret-admin-key}
+      - MAX_UPLOADS_PER_HOUR=12
+      - MAX_STARS_PER_USER=10
+    volumes:
+      - ./data:/app/data
