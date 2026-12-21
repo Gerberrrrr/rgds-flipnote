@@ -29,7 +29,7 @@ static const int MAX_UNDO = 24;
 
 static const char* PROJECTS_DIR = "projects";
 static const char* AUTOSAVE_PATH = "projects/autosave.flp";
-static const char* HATENA_CONF_PATH = "hatena.conf";
+static const char* GALLERY_CONF_PATH = "gallery.conf";
 static const char* SCREENSHOTS_DIR = "/data/screenshots";
 
 // Indexed pixel values inside a Frame:
@@ -206,10 +206,97 @@ static void flipVertical(FrameData& f) {
     }
 }
 
+static double wrapDeg360(double hDeg) {
+    while (hDeg < 0.0) hDeg += 360.0;
+    while (hDeg >= 360.0) hDeg -= 360.0;
+    return hDeg;
+}
+
+static uint32_t hsvToARGB(float hDegIn, float sIn, float vIn) {
+    double hDeg = wrapDeg360((double)hDegIn);
+    double s = std::clamp((double)sIn, 0.0, 1.0);
+    double v = std::clamp((double)vIn, 0.0, 1.0);
+    double c = v * s;
+    double h60 = hDeg / 60.0;
+    double hMod2 = h60 - 2.0 * std::floor(h60 * 0.5);
+    double x = c * (1.0 - std::fabs(hMod2 - 1.0));
+    double m = v - c;
+    double rf = 0, gf = 0, bf = 0;
+    if (hDeg < 60.0)       { rf = c; gf = x; bf = 0; }
+    else if (hDeg < 120.0) { rf = x; gf = c; bf = 0; }
+    else if (hDeg < 180.0) { rf = 0; gf = c; bf = x; }
+    else if (hDeg < 240.0) { rf = 0; gf = x; bf = c; }
+    else if (hDeg < 300.0) { rf = x; gf = 0; bf = c; }
+    else                   { rf = c; gf = 0; bf = x; }
+    uint32_t r = (uint32_t)std::clamp((int)std::round((rf + m) * 255.0), 0, 255);
+    uint32_t g = (uint32_t)std::clamp((int)std::round((gf + m) * 255.0), 0, 255);
+    uint32_t b = (uint32_t)std::clamp((int)std::round((bf + m) * 255.0), 0, 255);
+    return 0xFF000000u | (r << 16) | (g << 8) | b;
+}
+
+static void argbToHSV(uint32_t argb, float& hDeg, float& s, float& v) {
+    double r = ((argb >> 16) & 0xFF) / 255.0;
+    double g = ((argb >> 8) & 0xFF) / 255.0;
+    double b = (argb & 0xFF) / 255.0;
+    double mx = std::max({ r, g, b });
+    double mn = std::min({ r, g, b });
+    double d = mx - mn;
+    v = (float)mx;
+    s = (mx > 1e-5) ? (float)(d / mx) : 0.0f;
+    double h = 0.0;
+    if (d < 1e-5) {
+        h = 0.0;
+    } else if (mx == r) {
+        h = 60.0 * ((g - b) / d);
+    } else if (mx == g) {
+        h = 60.0 * (((b - r) / d) + 2.0);
+    } else {
+        h = 60.0 * (((r - g) / d) + 4.0);
+    }
+    hDeg = (float)wrapDeg360(h);
+}
+
+static std::string argbToHex(uint32_t argb) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%06X", (unsigned)(argb & 0xFFFFFFu));
+    return std::string(buf);
+}
+
+static bool parseHexARGB(const std::string& hex, uint32_t& out) {
+    if (hex.size() != 6) return false;
+    uint32_t val = 0;
+    for (char ch : hex) {
+        val <<= 4;
+        if (ch >= '0' && ch <= '9') val |= (uint32_t)(ch - '0');
+        else if (ch >= 'a' && ch <= 'f') val |= (uint32_t)(10 + ch - 'a');
+        else if (ch >= 'A' && ch <= 'F') val |= (uint32_t)(10 + ch - 'A');
+        else return false;
+    }
+    out = 0xFF000000u | val;
+    return true;
+}
+
+struct SwatchColor {
+    uint8_t defaultIdx = 1; // 1..4 for dynamic classic Flipnote inks, 0 for custom RGB
+    uint32_t argb = 0;      // 0xFFRRGGBB when defaultIdx == 0
+};
+
+static bool swatchesEqual(const SwatchColor& a, const SwatchColor& b) {
+    if (a.defaultIdx != b.defaultIdx) return false;
+    if (a.defaultIdx != 0) return true;
+    return (a.argb & 0xFFFFFFu) == (b.argb & 0xFFFFFFu);
+}
+
+static uint32_t swatchDisplayARGB(const SwatchColor& sc, bool paperDark) {
+    if (sc.defaultIdx >= 1 && sc.defaultIdx <= 4) return paletteARGB(sc.defaultIdx, paperDark);
+    return sc.argb ? sc.argb : paletteARGB(1, paperDark);
+}
+
 struct Project {
     bool paperDark = false;
     bool modeAnim = false;
     int fpsIdx = 4; // 8 FPS default (index into {1,2,4,6,8,12,15})
+    std::vector<uint32_t> customPalette; // indices 5 .. 5+N-1 (max 250)
     std::vector<FrameData> frames;
 
     Project() {
@@ -218,6 +305,53 @@ struct Project {
         frames.push_back(blank);
     }
 };
+
+static uint32_t projectColorARGB(const Project& proj, uint8_t idx) {
+    if (idx <= 4) return paletteARGB(idx, proj.paperDark);
+    size_t ci = (size_t)(idx - 5);
+    if (ci < proj.customPalette.size()) return proj.customPalette[ci];
+    return paletteARGB(0, proj.paperDark);
+}
+
+static std::vector<uint32_t> buildProjectPalette(const Project& proj) {
+    std::vector<uint32_t> pal;
+    pal.reserve(5 + proj.customPalette.size());
+    for (uint8_t i = 0; i < 5; ++i) pal.push_back(paletteARGB(i, proj.paperDark));
+    for (uint32_t c : proj.customPalette) pal.push_back(c);
+    return pal;
+}
+
+static uint8_t projectGetOrAddColor(Project& proj, uint32_t argb) {
+    uint32_t rgb = argb & 0xFFFFFFu;
+    for (uint8_t i = 1; i <= 4; ++i) {
+        if ((paletteARGB(i, proj.paperDark) & 0xFFFFFFu) == rgb) return i;
+    }
+    for (size_t i = 0; i < proj.customPalette.size(); ++i) {
+        if ((proj.customPalette[i] & 0xFFFFFFu) == rgb) return (uint8_t)(5 + i);
+    }
+    if (proj.customPalette.size() < 250) {
+        proj.customPalette.push_back(0xFF000000u | rgb);
+        return (uint8_t)(4 + proj.customPalette.size());
+    }
+    // Palette full (255 colors): pick closest existing custom color
+    int bestIdx = 5;
+    int bestDist = 1 << 30;
+    int r0 = (rgb >> 16) & 0xFF, g0 = (rgb >> 8) & 0xFF, b0 = rgb & 0xFF;
+    for (size_t i = 0; i < proj.customPalette.size(); ++i) {
+        uint32_t c = proj.customPalette[i];
+        int dr = r0 - (int)((c >> 16) & 0xFF);
+        int dg = g0 - (int)((c >> 8) & 0xFF);
+        int db = b0 - (int)(c & 0xFF);
+        int d = dr * dr + dg * dg + db * db;
+        if (d < bestDist) { bestDist = d; bestIdx = (int)(5 + i); }
+    }
+    return (uint8_t)bestIdx;
+}
+
+static uint8_t resolveSwatchToProjectInk(Project& proj, const SwatchColor& sc) {
+    if (sc.defaultIdx >= 1 && sc.defaultIdx <= 4) return sc.defaultIdx;
+    return projectGetOrAddColor(proj, sc.argb);
+}
 
 static bool ensureDir(const char* path) {
     struct stat st{};
@@ -233,8 +367,10 @@ static bool saveProjectFile(const std::string& path, const Project& proj) {
 
     const char magic[4] = { 'F', 'L', 'P', 'N' };
     f.write(magic, 4);
+    uint8_t customCnt = (uint8_t)std::min<size_t>(250, proj.customPalette.size());
+    uint8_t version = (customCnt > 0) ? 2 : 1;
     uint8_t hdr[4] = {
-        1,
+        version,
         (uint8_t)(proj.paperDark ? 1 : 0),
         (uint8_t)std::clamp(proj.fpsIdx, 0, NUM_FPS - 1),
         (uint8_t)(proj.modeAnim ? 1 : 0)
@@ -246,6 +382,19 @@ static bool saveProjectFile(const std::string& path, const Project& proj) {
         (uint16_t)CANVAS_H
     };
     f.write((const char*)dims, sizeof(dims));
+
+    if (version == 2) {
+        f.write((const char*)&customCnt, 1);
+        for (uint8_t ci = 0; ci < customCnt; ++ci) {
+            uint32_t c = proj.customPalette[ci];
+            uint8_t rgb[3] = {
+                (uint8_t)((c >> 16) & 0xFF),
+                (uint8_t)((c >> 8) & 0xFF),
+                (uint8_t)(c & 0xFF)
+            };
+            f.write((const char*)rgb, 3);
+        }
+    }
 
     // Simple RLE encoding per frame: [count (1..255), value]
     std::vector<uint8_t> rle;
@@ -290,7 +439,7 @@ static bool loadProjectFile(const std::string& path, Project& out) {
 
     uint8_t hdr[4] = {};
     f.read((char*)hdr, 4);
-    if (!f.good() || hdr[0] != 1) return false;
+    if (!f.good() || (hdr[0] != 1 && hdr[0] != 2)) return false;
 
     uint16_t dims[3] = {};
     f.read((char*)dims, sizeof(dims));
@@ -303,6 +452,20 @@ static bool loadProjectFile(const std::string& path, Project& out) {
     p.fpsIdx = std::clamp((int)hdr[2], 0, NUM_FPS - 1);
     p.modeAnim = (hdr[3] != 0);
     p.frames.clear();
+
+    if (hdr[0] == 2) {
+        uint8_t customCnt = 0;
+        f.read((char*)&customCnt, 1);
+        if (!f.good() || customCnt > 250) return false;
+        p.customPalette.reserve(customCnt);
+        for (uint8_t ci = 0; ci < customCnt; ++ci) {
+            uint8_t rgb[3] = {};
+            f.read((char*)rgb, 3);
+            if (!f.good()) return false;
+            p.customPalette.push_back(0xFF000000u | ((uint32_t)rgb[0] << 16) | ((uint32_t)rgb[1] << 8) | (uint32_t)rgb[2]);
+        }
+    }
+    uint8_t maxIdx = (uint8_t)(4 + p.customPalette.size());
 
     for (uint16_t fi = 0; fi < dims[0]; ++fi) {
         uint32_t len = 0;
@@ -320,7 +483,7 @@ static bool loadProjectFile(const std::string& path, Project& out) {
         for (uint32_t j = 0; j + 1 < len && pos < CANVAS_PIXELS; j += 2) {
             uint8_t cnt = rle[j];
             uint8_t val = rle[j + 1];
-            if (val > 4) val = 0;
+            if (val > maxIdx) val = 0;
             for (int c = 0; c < cnt && pos < CANVAS_PIXELS; ++c) {
                 fr[pos++] = val;
             }
@@ -375,20 +538,26 @@ static void appendPngChunk(std::vector<uint8_t>& out, const char type[4], const 
     appendBE32(out, crc);
 }
 
-// Dependency-free lossless 4-bit indexed PNG writer (w must be even)
-static bool writeIndexedPng(const std::string& path, const std::vector<uint8_t>& idxPixels, int w, int h, bool paperDark) {
-    if (w <= 0 || h <= 0 || (w & 1) != 0 || (int)idxPixels.size() < w * h) return false;
+// Dependency-free lossless indexed PNG writer (4-bit for <=16 colors, 8-bit for >16 colors)
+static bool writeIndexedPng(const std::string& path, const std::vector<uint8_t>& idxPixels, int w, int h,
+                            const std::vector<uint32_t>& pal) {
+    if (w <= 0 || h <= 0 || (w & 1) != 0 || (int)idxPixels.size() < w * h || pal.empty() || pal.size() > 256) return false;
 
+    bool use8Bit = (pal.size() > 16);
     std::vector<uint8_t> raw;
-    size_t rowBytes = 1 + (size_t)(w / 2);
+    size_t rowBytes = 1 + (use8Bit ? (size_t)w : (size_t)(w / 2));
     raw.reserve((size_t)h * rowBytes);
     for (int y = 0; y < h; ++y) {
         raw.push_back(0x00); // filter type None
         const uint8_t* row = idxPixels.data() + (size_t)y * (size_t)w;
-        for (int x = 0; x < w; x += 2) {
-            uint8_t p0 = row[x] & 0x0Fu;
-            uint8_t p1 = row[x + 1] & 0x0Fu;
-            raw.push_back((uint8_t)((p0 << 4) | p1));
+        if (use8Bit) {
+            raw.insert(raw.end(), row, row + w);
+        } else {
+            for (int x = 0; x < w; x += 2) {
+                uint8_t p0 = row[x] & 0x0Fu;
+                uint8_t p1 = row[x + 1] & 0x0Fu;
+                raw.push_back((uint8_t)((p0 << 4) | p1));
+            }
         }
     }
 
@@ -419,23 +588,23 @@ static bool writeIndexedPng(const std::string& path, const std::vector<uint8_t>&
     appendBE32(zdata, (s2 << 16) | s1);
 
     std::vector<uint8_t> png;
-    png.reserve(zdata.size() + 128);
+    png.reserve(zdata.size() + 128 + pal.size() * 3);
     static const uint8_t sig[8] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
     png.insert(png.end(), sig, sig + 8);
 
     std::vector<uint8_t> ihdr;
     appendBE32(ihdr, (uint32_t)w);
     appendBE32(ihdr, (uint32_t)h);
-    ihdr.push_back(4); // 4-bit indexed
-    ihdr.push_back(3); // color type: indexed
+    ihdr.push_back(use8Bit ? 8 : 4); // 4-bit or 8-bit indexed
+    ihdr.push_back(3);               // color type: indexed
     ihdr.push_back(0);
     ihdr.push_back(0);
     ihdr.push_back(0);
     appendPngChunk(png, "IHDR", ihdr);
 
     std::vector<uint8_t> plte;
-    for (uint8_t i = 0; i < 5; ++i) {
-        uint32_t c = paletteARGB(i, paperDark);
+    plte.reserve(pal.size() * 3);
+    for (uint32_t c : pal) {
         plte.push_back((uint8_t)((c >> 16) & 0xFF));
         plte.push_back((uint8_t)((c >> 8) & 0xFF));
         plte.push_back((uint8_t)(c & 0xFF));
@@ -456,8 +625,9 @@ static bool writeIndexedPng(const std::string& path, const std::vector<uint8_t>&
     return true;
 }
 
-static bool exportFramePng(const FrameData& fr, bool paperDark, std::string& outPath) {
+static bool exportFramePng(const Project& proj, int frameIdx, std::string& outPath) {
     outPath = resolveExportDir() + "/flipnote_" + makeTimestampString() + ".png";
+    const FrameData& fr = proj.frames[std::clamp(frameIdx, 0, (int)proj.frames.size() - 1)];
     const int w = CANVAS_W * 2, h = CANVAS_H * 2;
     std::vector<uint8_t> pix((size_t)w * (size_t)h, 0);
     for (int y = 0; y < CANVAS_H; ++y) {
@@ -470,7 +640,7 @@ static bool exportFramePng(const FrameData& fr, bool paperDark, std::string& out
             pix[(dy + 1) * w + dx + 1] = v;
         }
     }
-    return writeIndexedPng(outPath, pix, w, h, paperDark);
+    return writeIndexedPng(outPath, pix, w, h, buildProjectPalette(proj));
 }
 
 static bool exportSpriteSheetPng(const Project& proj, std::string& outPath) {
@@ -490,13 +660,19 @@ static bool exportSpriteSheetPng(const Project& proj, std::string& outPath) {
                         fr.data() + (size_t)y * (size_t)CANVAS_W, CANVAS_W);
         }
     }
-    return writeIndexedPng(outPath, pix, w, h, proj.paperDark);
+    return writeIndexedPng(outPath, pix, w, h, buildProjectPalette(proj));
 }
 
-// Dependency-free animated GIF89a (LZW) encoder at 2x (512x384), looping infinitely at project FPS
+// Dependency-free animated GIF89a (LZW) encoder at 2x (512x384), dynamic 8..256 color palette
 static bool exportAnimGif(const Project& proj, std::string& outPath) {
     outPath = resolveExportDir() + "/flipnote_" + makeTimestampString() + ".gif";
     const int w = CANVAS_W * 2, h = CANVAS_H * 2;
+    std::vector<uint32_t> pal = buildProjectPalette(proj);
+    int bits = 3;
+    while (bits < 8 && (1 << bits) < (int)pal.size()) bits++;
+    int gctSize = 1 << bits;
+    int mask = gctSize - 1;
+
     std::vector<uint8_t> out;
     out.reserve(65536);
 
@@ -505,18 +681,18 @@ static bool exportAnimGif(const Project& proj, std::string& outPath) {
         out.push_back((uint8_t)((v >> 8) & 0xFF));
     };
 
-    // GIF89a header + Logical Screen Descriptor (8-color global palette)
+    // GIF89a header + Logical Screen Descriptor
     const char hdr[6] = { 'G', 'I', 'F', '8', '9', 'a' };
     out.insert(out.end(), hdr, hdr + 6);
     pushLE16((uint16_t)w);
     pushLE16((uint16_t)h);
-    out.push_back(0xA2); // GCT flag=1, color res=2 (3-bit), sort=0, size=2 (8 colors)
+    out.push_back((uint8_t)(0xF0 | (bits - 1))); // GCT flag=1, 8-bit color res, size=2^bits
     out.push_back(0x00);
     out.push_back(0x00);
 
-    for (uint8_t i = 0; i < 8; ++i) {
-        if (i < 5) {
-            uint32_t c = paletteARGB(i, proj.paperDark);
+    for (int i = 0; i < gctSize; ++i) {
+        if (i < (int)pal.size()) {
+            uint32_t c = pal[i];
             out.push_back((uint8_t)((c >> 16) & 0xFF));
             out.push_back((uint8_t)((c >> 8) & 0xFF));
             out.push_back((uint8_t)(c & 0xFF));
@@ -534,7 +710,10 @@ static bool exportAnimGif(const Project& proj, std::string& outPath) {
     out.insert(out.end(), netscape, netscape + sizeof(netscape));
 
     uint16_t delayCs = (uint16_t)std::max(1, (int)std::round(100.0 / (double)FPS_OPTIONS[proj.fpsIdx]));
-    std::vector<int> dict(4096 * 8, -1);
+    const int minCodeSize = bits;
+    const int clearCode = 1 << minCodeSize;
+    const int eoiCode = clearCode + 1;
+    std::vector<int16_t> dict((size_t)4096 * (size_t)gctSize, -1);
 
     for (const FrameData& fr : proj.frames) {
         // Graphic Control Extension
@@ -552,10 +731,6 @@ static bool exportAnimGif(const Project& proj, std::string& outPath) {
         pushLE16((uint16_t)w); pushLE16((uint16_t)h);
         out.push_back(0x00);
 
-        // LZW stream (minCodeSize = 3 -> clear=8, eoi=9)
-        const int minCodeSize = 3;
-        const int clearCode = 8;
-        const int eoiCode = 9;
         out.push_back((uint8_t)minCodeSize);
 
         uint32_t bitBuf = 0;
@@ -569,9 +744,9 @@ static bool exportAnimGif(const Project& proj, std::string& outPath) {
                 sub.clear();
             }
         };
-        auto emitCode = [&](int code, int bits) {
+        auto emitCode = [&](int code, int nbits) {
             bitBuf |= ((uint32_t)code << bitCnt);
-            bitCnt += bits;
+            bitCnt += nbits;
             while (bitCnt >= 8) {
                 sub.push_back((uint8_t)(bitBuf & 0xFF));
                 bitBuf >>= 8;
@@ -580,32 +755,32 @@ static bool exportAnimGif(const Project& proj, std::string& outPath) {
             }
         };
 
-        std::fill(dict.begin(), dict.end(), -1);
-        int codeSize = 4;
-        int nextCode = 10;
+        std::fill(dict.begin(), dict.end(), (int16_t)-1);
+        int codeSize = minCodeSize + 1;
+        int nextCode = eoiCode + 1;
         emitCode(clearCode, codeSize);
 
-        int prefix = fr[0] & 7;
+        int prefix = fr[0] & mask;
         for (int y = 0; y < h; ++y) {
             const uint8_t* srcRow = fr.data() + (size_t)(y / 2) * (size_t)CANVAS_W;
             int startX = (y == 0) ? 1 : 0;
             for (int x = startX; x < w; ++x) {
-                int k = srcRow[x / 2] & 7;
-                int nxt = dict[prefix * 8 + k];
+                int k = srcRow[x / 2] & mask;
+                int16_t nxt = dict[(size_t)prefix * (size_t)gctSize + (size_t)k];
                 if (nxt >= 0) {
                     prefix = nxt;
                 } else {
                     emitCode(prefix, codeSize);
                     if (nextCode < 4096) {
-                        dict[prefix * 8 + k] = nextCode++;
+                        dict[(size_t)prefix * (size_t)gctSize + (size_t)k] = (int16_t)nextCode++;
                         if (nextCode > (1 << codeSize) && codeSize < 12) {
                             codeSize++;
                         }
                     } else {
                         emitCode(clearCode, codeSize);
-                        std::fill(dict.begin(), dict.end(), -1);
-                        codeSize = 4;
-                        nextCode = 10;
+                        std::fill(dict.begin(), dict.end(), (int16_t)-1);
+                        codeSize = minCodeSize + 1;
+                        nextCode = eoiCode + 1;
                     }
                     prefix = k;
                 }
@@ -632,8 +807,9 @@ static bool exportAnimGif(const Project& proj, std::string& outPath) {
     return true;
 }
 
-static bool exportFrameBmp(const FrameData& fr, bool paperDark, std::string& outPath) {
+static bool exportFrameBmp(const Project& proj, int frameIdx, std::string& outPath) {
     outPath = resolveExportDir() + "/flipnote_" + makeTimestampString() + ".bmp";
+    const FrameData& fr = proj.frames[std::clamp(frameIdx, 0, (int)proj.frames.size() - 1)];
 
     SDL_Surface* surf = SDL_CreateRGBSurfaceWithFormat(0, CANVAS_W * 2, CANVAS_H * 2, 32, SDL_PIXELFORMAT_ARGB8888);
     if (!surf) return false;
@@ -641,7 +817,7 @@ static bool exportFrameBmp(const FrameData& fr, bool paperDark, std::string& out
     int pitchPx = surf->pitch / 4;
     for (int y = 0; y < CANVAS_H; ++y) {
         for (int x = 0; x < CANVAS_W; ++x) {
-            uint32_t c = paletteARGB(fr[y * CANVAS_W + x], paperDark);
+            uint32_t c = projectColorARGB(proj, fr[y * CANVAS_W + x]);
             int dx = x * 2, dy = y * 2;
             pix[dy * pitchPx + dx] = c;
             pix[dy * pitchPx + dx + 1] = c;
@@ -654,13 +830,18 @@ static bool exportFrameBmp(const FrameData& fr, bool paperDark, std::string& out
     return rc == 0;
 }
 
-struct HatenaConfig {
-    std::string serverUrl = "http://192.168.1.100:8088";
+struct GalleryConfig {
+    std::string serverUrl = "https://flipnote.apo.co.pl";
     std::string nick = "RGDSUser";
     std::string deviceId;
+    bool darkMode = false;
+    std::array<SwatchColor, 4> recentColors = {{
+        { 1, 0 }, { 2, 0 }, { 3, 0 }, { 4, 0 }
+    }};
+    std::array<uint32_t, 8> customSlots = {{ 0, 0, 0, 0, 0, 0, 0, 0 }};
 };
 
-struct HatenaPost {
+struct GalleryPost {
     int id = 0;
     std::string title;
     std::string author;
@@ -670,6 +851,7 @@ struct HatenaPost {
     int stars = 0;
     long long createdTs = 0;
     bool isMine = false;
+    bool starred = false;
 };
 
 static std::string trimWhitespace(const std::string& s) {
@@ -696,24 +878,38 @@ static std::string generateDeviceId() {
     return o.str();
 }
 
-static bool saveHatenaConfig(const HatenaConfig& cfg) {
-    std::string tmp = std::string(HATENA_CONF_PATH) + ".tmp";
+static bool saveGalleryConfig(const GalleryConfig& cfg) {
+    std::string tmp = std::string(GALLERY_CONF_PATH) + ".tmp";
     std::ofstream f(tmp, std::ios::trunc);
     if (!f.is_open()) return false;
-    f << "# RGDS Flipnote Hatena Online config\n"
+    f << "# RGDS Flipnote Gallery config\n"
       << "server=" << cfg.serverUrl << "\n"
       << "nick=" << cfg.nick << "\n"
-      << "device_id=" << cfg.deviceId << "\n";
+      << "device_id=" << cfg.deviceId << "\n"
+      << "dark_mode=" << (cfg.darkMode ? "1" : "0") << "\n"
+      << "recent=";
+    for (int i = 0; i < 4; ++i) {
+        if (i > 0) f << ",";
+        if (cfg.recentColors[i].defaultIdx >= 1 && cfg.recentColors[i].defaultIdx <= 4) {
+            f << "d" << (int)cfg.recentColors[i].defaultIdx;
+        } else {
+            f << argbToHex(cfg.recentColors[i].argb);
+        }
+    }
+    f << "\n";
+    for (int i = 0; i < 8; ++i) {
+        f << "slot" << i << "=" << (cfg.customSlots[i] ? argbToHex(cfg.customSlots[i]) : "") << "\n";
+    }
     f.flush();
     bool ok = f.good();
     f.close();
     if (!ok) { std::remove(tmp.c_str()); return false; }
-    return std::rename(tmp.c_str(), HATENA_CONF_PATH) == 0;
+    return std::rename(tmp.c_str(), GALLERY_CONF_PATH) == 0;
 }
 
-static HatenaConfig loadHatenaConfig() {
-    HatenaConfig cfg;
-    std::ifstream f(HATENA_CONF_PATH);
+static GalleryConfig loadGalleryConfig() {
+    GalleryConfig cfg;
+    std::ifstream f(GALLERY_CONF_PATH);
     std::string line;
     while (std::getline(f, line)) {
         std::string t = trimWhitespace(line);
@@ -725,11 +921,31 @@ static HatenaConfig loadHatenaConfig() {
         if (k == "server" && !v.empty()) cfg.serverUrl = v;
         else if (k == "nick" && !v.empty()) cfg.nick = v;
         else if (k == "device_id" && !v.empty()) cfg.deviceId = v;
+        else if (k == "dark_mode") cfg.darkMode = (v == "1" || v == "true");
+        else if (k == "recent" && !v.empty()) {
+            std::stringstream ss(v);
+            std::string tok;
+            int idx = 0;
+            while (std::getline(ss, tok, ',') && idx < 4) {
+                tok = trimWhitespace(tok);
+                uint32_t parsed = 0;
+                if (tok.size() == 2 && tok[0] == 'd' && tok[1] >= '1' && tok[1] <= '4') {
+                    cfg.recentColors[idx] = SwatchColor{ (uint8_t)(tok[1] - '0'), 0 };
+                } else if (parseHexARGB(tok, parsed)) {
+                    cfg.recentColors[idx] = SwatchColor{ 0, parsed };
+                }
+                idx++;
+            }
+        } else if (k.rfind("slot", 0) == 0 && k.size() == 5 && k[4] >= '0' && k[4] <= '7') {
+            int si = k[4] - '0';
+            uint32_t parsed = 0;
+            cfg.customSlots[si] = parseHexARGB(v, parsed) ? parsed : 0;
+        }
     }
     while (!cfg.serverUrl.empty() && cfg.serverUrl.back() == '/') cfg.serverUrl.pop_back();
     if (cfg.deviceId.size() < 6) {
         cfg.deviceId = generateDeviceId();
-        saveHatenaConfig(cfg);
+        saveGalleryConfig(cfg);
     }
     return cfg;
 }
@@ -783,7 +999,7 @@ static bool runCurl(const std::vector<std::string>& extraArgs, std::string& outB
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-static bool hatenaFetchPosts(const HatenaConfig& cfg, const std::string& sortMode, std::vector<HatenaPost>& out) {
+static bool galleryFetchPosts(const GalleryConfig& cfg, const std::string& sortMode, std::vector<GalleryPost>& out) {
     out.clear();
     std::string url = cfg.serverUrl + "/api/posts.tsv?sort=" + sortMode + "&device=" + cfg.deviceId + "&limit=40";
     std::string body;
@@ -799,7 +1015,7 @@ static bool hatenaFetchPosts(const HatenaConfig& cfg, const std::string& sortMod
         while (std::getline(ls, item, '\t')) cols.push_back(item);
         if (cols.size() < 9) continue;
         try {
-            HatenaPost hp;
+            GalleryPost hp;
             hp.id = std::stoi(cols[0]);
             hp.title = cols[1];
             hp.author = cols[2];
@@ -809,14 +1025,15 @@ static bool hatenaFetchPosts(const HatenaConfig& cfg, const std::string& sortMod
             hp.stars = std::stoi(cols[6]);
             hp.createdTs = std::stoll(cols[7]);
             hp.isMine = (std::stoi(cols[8]) != 0);
+            hp.starred = (cols.size() >= 10 && std::stoi(cols[9]) != 0);
             out.push_back(std::move(hp));
         } catch (...) {}
     }
     return true;
 }
 
-static bool hatenaDownloadFlp(const HatenaConfig& cfg, int postId, std::string& localPath) {
-    localPath = "/tmp/hatena_cache_" + std::to_string(postId) + ".flp";
+static bool galleryDownloadFlp(const GalleryConfig& cfg, int postId, std::string& localPath) {
+    localPath = "/tmp/gallery_cache_" + std::to_string(postId) + ".flp";
     struct stat st{};
     if (stat(localPath.c_str(), &st) == 0 && st.st_size >= 18) return true;
     std::string tmpPath = localPath + ".tmp";
@@ -833,8 +1050,8 @@ static bool hatenaDownloadFlp(const HatenaConfig& cfg, int postId, std::string& 
     return true;
 }
 
-static bool hatenaUploadFlp(const HatenaConfig& cfg, const Project& proj, const std::string& title, std::string& outId) {
-    const std::string upPath = "/tmp/hatena_upload.flp";
+static bool galleryUploadFlp(const GalleryConfig& cfg, const Project& proj, const std::string& title, std::string& outId) {
+    const std::string upPath = "/tmp/gallery_upload.flp";
     if (!saveProjectFile(upPath, proj)) return false;
     std::string body;
     bool ok = runCurl({
@@ -855,8 +1072,8 @@ static bool hatenaUploadFlp(const HatenaConfig& cfg, const Project& proj, const 
     return false;
 }
 
-static bool hatenaStarPost(const HatenaConfig& cfg, int postId, int& outStars, bool& hitLimit) {
-    hitLimit = false;
+static bool galleryStarPost(const GalleryConfig& cfg, int postId, int& outStars, bool& outStarred) {
+    outStarred = false;
     std::string body;
     bool ok = runCurl({
         "-X", "POST",
@@ -866,12 +1083,13 @@ static bool hatenaStarPost(const HatenaConfig& cfg, int postId, int& outStars, b
     if (!ok) return false;
     size_t tab = body.find('\t');
     if (tab == std::string::npos) return false;
-    hitLimit = (body.rfind("LIMIT\t", 0) == 0);
+    std::string status = trimWhitespace(body.substr(0, tab));
+    outStarred = (status == "STARRED" || status == "OK");
     try { outStars = std::stoi(trimWhitespace(body.substr(tab + 1))); } catch (...) { return false; }
     return true;
 }
 
-static bool hatenaReportPost(const HatenaConfig& cfg, int postId) {
+static bool galleryReportPost(const GalleryConfig& cfg, int postId) {
     std::string body;
     return runCurl({
         "-X", "POST",
@@ -880,7 +1098,7 @@ static bool hatenaReportPost(const HatenaConfig& cfg, int postId) {
     }, body);
 }
 
-static bool hatenaDeletePost(const HatenaConfig& cfg, int postId) {
+static bool galleryDeletePost(const GalleryConfig& cfg, int postId) {
     std::string body;
     return runCurl({
         "-X", "DELETE",
@@ -889,7 +1107,7 @@ static bool hatenaDeletePost(const HatenaConfig& cfg, int postId) {
     }, body);
 }
 
-static bool hatenaTestHealth(const HatenaConfig& cfg) {
+static bool galleryTestHealth(const GalleryConfig& cfg) {
     std::string body;
     return runCurl({ cfg.serverUrl + "/api/health" }, body) && trimWhitespace(body) == "ok";
 }
@@ -925,7 +1143,7 @@ static std::vector<GalleryItem> scanProjects() {
             f.read(magic, 4);
             f.read((char*)hdr, 4);
             f.read((char*)dims, sizeof(dims));
-            if (f.good() && std::memcmp(magic, "FLPN", 4) == 0 && hdr[0] == 1) {
+            if (f.good() && std::memcmp(magic, "FLPN", 4) == 0 && (hdr[0] == 1 || hdr[0] == 2)) {
                 gi.modeAnim = (hdr[3] != 0);
                 gi.frameCount = dims[0];
                 items.push_back(gi);
@@ -957,11 +1175,72 @@ static void drawTextCentered(SDL_Renderer* ren, TTF_Font* font, const std::strin
     drawText(ren, font, text, r.x + (r.w - tw) / 2, r.y + (r.h - th) / 2, col);
 }
 
-// Warm Flipnote Studio memo-pad desk background with subtle dot grid
-static void drawDeskBackground(SDL_Renderer* ren) {
-    SDL_SetRenderDrawColor(ren, 239, 234, 221, 255); // #EFEADD
+struct UiTheme {
+    bool dark = false;
+    SDL_Color deskBg;
+    SDL_Color deskDot;
+    SDL_Color cardBg;
+    SDL_Color cardSelBg;
+    SDL_Color btnBevel;
+    SDL_Color btnDisBg;
+    SDL_Color btnDisBrd;
+    SDL_Color btnDisTxt;
+    SDL_Color shadow;
+    SDL_Color ink;
+    SDL_Color border;
+    SDL_Color muted;
+    SDL_Color starPillBg;
+    SDL_Color starPillTxt;
+    SDL_Color starPillHotBg;
+    SDL_Color starPillHotTxt;
+};
+
+static UiTheme makeUiTheme(bool dark) {
+    UiTheme t{};
+    t.dark = dark;
+    if (!dark) {
+        t.deskBg         = {239, 234, 221, 255}; // #EFEADD warm Flipnote desk
+        t.deskDot        = {210, 201, 181, 255}; // #D2C9B5 dot grid
+        t.cardBg         = {255, 253, 247, 255}; // notebook white
+        t.cardSelBg      = {255, 242, 214, 255}; // warm orange tint
+        t.btnBevel       = {224, 216, 198, 255};
+        t.btnDisBg       = {222, 215, 198, 255};
+        t.btnDisBrd      = {170, 162, 144, 255};
+        t.btnDisTxt      = {150, 142, 126, 255};
+        t.shadow         = {188, 178, 158, 255};
+        t.ink            = { 30,  27,  24, 255};
+        t.border         = { 30,  27,  24, 255};
+        t.muted          = {108, 101,  90, 255};
+        t.starPillBg     = {242, 236, 220, 255};
+        t.starPillTxt    = { 95,  88,  76, 255};
+        t.starPillHotBg  = {255, 220,  96, 255};
+        t.starPillHotTxt = {115,  64,   0, 255};
+    } else {
+        t.deskBg         = { 20,  22,  28, 255}; // #14161C dark studio desk
+        t.deskDot        = { 38,  41,  54, 255}; // #262936 subtle dot grid
+        t.cardBg         = { 32,  35,  46, 255}; // #20232E dark card/button
+        t.cardSelBg      = { 54,  47,  38, 255}; // warm dark highlight
+        t.btnBevel       = { 22,  24,  32, 255};
+        t.btnDisBg       = { 26,  28,  36, 255};
+        t.btnDisBrd      = { 54,  58,  74, 255};
+        t.btnDisTxt      = { 96, 100, 118, 255};
+        t.shadow         = { 10,  11,  15, 255};
+        t.ink            = {241, 237, 228, 255}; // crisp light text
+        t.border         = { 78,  84, 106, 255};
+        t.muted          = {158, 162, 178, 255};
+        t.starPillBg     = { 42,  46,  60, 255};
+        t.starPillTxt    = {186, 184, 176, 255};
+        t.starPillHotBg  = {255, 202,  40, 255};
+        t.starPillHotTxt = { 42,  24,   0, 255};
+    }
+    return t;
+}
+
+// Flipbook memo-pad desk background with subtle dot grid (light or dark)
+static void drawDeskBackground(SDL_Renderer* ren, const UiTheme& th) {
+    SDL_SetRenderDrawColor(ren, th.deskBg.r, th.deskBg.g, th.deskBg.b, 255);
     SDL_RenderClear(ren);
-    SDL_SetRenderDrawColor(ren, 210, 201, 181, 255); // #D2C9B5 dot grid
+    SDL_SetRenderDrawColor(ren, th.deskDot.r, th.deskDot.g, th.deskDot.b, 255);
     for (int y = 8; y < UI_H; y += 16) {
         for (int x = 8; x < UI_W; x += 16) {
             SDL_Rect dot{ x, y, 2, 2 };
@@ -978,48 +1257,78 @@ static void drawThickBorder(SDL_Renderer* ren, SDL_Rect r, SDL_Color col, int th
     }
 }
 
-// Authentic Nintendo DSi Flipnote Studio bevelled tactile button (cream white / bright orange + 2px ink outline + hard shadow)
-static void drawFlipButton(SDL_Renderer* ren, TTF_Font* font, SDL_Rect r, const std::string& label,
+// Classic flipbook bevelled tactile button
+static void drawFlipButton(SDL_Renderer* ren, TTF_Font* font, const UiTheme& th, SDL_Rect r, const std::string& label,
                            bool active, bool enabled = true, SDL_Color activeBg = {255, 107, 0, 255}) {
-    // Hard tactile drop shadow
     if (enabled) {
         SDL_Rect sh{ r.x + 2, r.y + 2, r.w, r.h };
-        SDL_SetRenderDrawColor(ren, 188, 178, 158, 255);
+        SDL_SetRenderDrawColor(ren, th.shadow.r, th.shadow.g, th.shadow.b, 255);
         SDL_RenderFillRect(ren, &sh);
     }
 
     if (!enabled) {
-        SDL_SetRenderDrawColor(ren, 222, 215, 198, 255);
+        SDL_SetRenderDrawColor(ren, th.btnDisBg.r, th.btnDisBg.g, th.btnDisBg.b, 255);
     } else if (active) {
         SDL_SetRenderDrawColor(ren, activeBg.r, activeBg.g, activeBg.b, 255);
     } else {
-        SDL_SetRenderDrawColor(ren, 255, 253, 247, 255); // crisp notebook white
+        SDL_SetRenderDrawColor(ren, th.cardBg.r, th.cardBg.g, th.cardBg.b, 255);
     }
     SDL_RenderFillRect(ren, &r);
 
-    // Subtle bottom bevel inside inactive buttons
     if (enabled && !active) {
         SDL_Rect bev{ r.x + 2, r.y + r.h - 4, r.w - 4, 2 };
-        SDL_SetRenderDrawColor(ren, 224, 216, 198, 255);
+        SDL_SetRenderDrawColor(ren, th.btnBevel.r, th.btnBevel.g, th.btnBevel.b, 255);
         SDL_RenderFillRect(ren, &bev);
     }
 
-    SDL_Color brd = !enabled ? SDL_Color{170, 162, 144, 255} : SDL_Color{30, 27, 24, 255};
+    SDL_Color brd = !enabled ? th.btnDisBrd : th.border;
     drawThickBorder(ren, r, brd, 2);
 
     bool brightYellow = active && (activeBg.r > 220 && activeBg.g > 180 && activeBg.b < 120);
-    SDL_Color txt = !enabled ? SDL_Color{150, 142, 126, 255}
+    SDL_Color txt = !enabled ? th.btnDisTxt
                              : (active ? (brightYellow ? SDL_Color{30, 27, 24, 255} : SDL_Color{255, 255, 255, 255})
-                                       : SDL_Color{30, 27, 24, 255});
+                                       : th.ink);
     drawTextCentered(ren, font, label, r, txt);
 }
 
-// Mini Flipnote Studio pixel icons inside the left-rail tool buttons (iconId: 0=Pen,1=Eras,2=Fill,3=Line,4=Rect,5=Undo,6=Redo)
-static void drawToolButton(SDL_Renderer* ren, TTF_Font* fontTiny, SDL_Rect r, const std::string& label,
+// Crisp pixel Moon (tap for Dark) / Sun (tap for Light) theme toggle button
+static void drawThemeButton(SDL_Renderer* ren, const UiTheme& th, SDL_Rect r) {
+    drawFlipButton(ren, nullptr, th, r, "", th.dark, true, SDL_Color{56, 62, 84, 255});
+    int cx = r.x + r.w / 2;
+    int cy = r.y + r.h / 2;
+    if (th.dark) {
+        // Bright warm Sun icon (click to switch to Light mode)
+        SDL_SetRenderDrawColor(ren, 255, 210, 64, 255);
+        SDL_Rect core{ cx - 4, cy - 4, 9, 9 };
+        SDL_RenderFillRect(ren, &core);
+        SDL_Rect rays[8] = {
+            { cx - 1, cy - 9, 3, 3 }, { cx - 1, cy + 7, 3, 3 },
+            { cx - 9, cy - 1, 3, 3 }, { cx + 7, cy - 1, 3, 3 },
+            { cx - 7, cy - 7, 2, 2 }, { cx + 6, cy - 7, 2, 2 },
+            { cx - 7, cy + 6, 2, 2 }, { cx + 6, cy + 6, 2, 2 }
+        };
+        for (const auto& ray : rays) SDL_RenderFillRect(ren, &ray);
+    } else {
+        // Dark Crescent Moon icon (click to switch to Dark mode)
+        for (int dy = -7; dy <= 7; ++dy) {
+            for (int dx = -7; dx <= 7; ++dx) {
+                int d1 = dx * dx + dy * dy;
+                int d2 = (dx - 4) * (dx - 4) + (dy + 2) * (dy + 2);
+                if (d1 <= 49 && d2 > 34) {
+                    SDL_SetRenderDrawColor(ren, 42, 46, 68, 255);
+                    SDL_RenderDrawPoint(ren, cx + dx, cy + dy);
+                }
+            }
+        }
+    }
+}
+
+// Mini Flipbook pixel icons inside the left-rail tool buttons (iconId: 0=Pen,1=Eras,2=Fill,3=Line,4=Rect,5=Undo,6=Redo)
+static void drawToolButton(SDL_Renderer* ren, TTF_Font* fontTiny, const UiTheme& th, SDL_Rect r, const std::string& label,
                            int iconId, bool active, bool enabled = true) {
-    drawFlipButton(ren, nullptr, r, "", active, enabled);
-    SDL_Color fg = !enabled ? SDL_Color{150, 142, 126, 255}
-                            : (active ? SDL_Color{255, 255, 255, 255} : SDL_Color{30, 27, 24, 255});
+    drawFlipButton(ren, nullptr, th, r, "", active, enabled);
+    SDL_Color fg = !enabled ? th.btnDisTxt
+                            : (active ? SDL_Color{255, 255, 255, 255} : th.ink);
     SDL_SetRenderDrawColor(ren, fg.r, fg.g, fg.b, 255);
 
     int cx = r.x + r.w / 2;
@@ -1110,15 +1419,15 @@ static void drawPolandballIcon(SDL_Renderer* ren, int x, int y) {
 }
 
 static void renderFrameToPixels(std::vector<uint32_t>& outBuf,
+                                const Project& proj,
                                 const FrameData& frame,
                                 const FrameData* onionPrev,
-                                bool paperDark,
                                 bool showGrid,
                                 const FrameData* shapePreview = nullptr) {
     outBuf.resize(CANVAS_PIXELS);
-    uint32_t bg = paletteARGB(0, paperDark);
-    uint32_t gridCol = paperDark ? 0xFF2A2A34u : 0xFFE2DFD4u;
-    uint32_t onionTint = paperDark ? 0xFF6EA8FFu : 0xFFE07030u;
+    uint32_t bg = paletteARGB(0, proj.paperDark);
+    uint32_t gridCol = proj.paperDark ? 0xFF2A2A34u : 0xFFE2DFD4u;
+    uint32_t onionTint = proj.paperDark ? 0xFF6EA8FFu : 0xFFE07030u;
 
     for (int y = 0; y < CANVAS_H; ++y) {
         bool gridY = showGrid && ((y % 16) == 0);
@@ -1127,7 +1436,7 @@ static void renderFrameToPixels(std::vector<uint32_t>& outBuf,
             uint8_t v = shapePreview ? (*shapePreview)[idx] : frame[idx];
             uint32_t col = bg;
             if (v != 0) {
-                col = paletteARGB(v, paperDark);
+                col = projectColorARGB(proj, v);
             } else {
                 if (showGrid && (gridY || (x % 16) == 0)) {
                     col = gridCol;
@@ -1137,6 +1446,71 @@ static void renderFrameToPixels(std::vector<uint32_t>& outBuf,
                 }
             }
             outBuf[idx] = col;
+        }
+    }
+}
+
+static void renderColorWheelPixels(std::vector<uint32_t>& outBuf, int size, int radius, float valV, SDL_Color bgCol) {
+    outBuf.resize((size_t)size * (size_t)size);
+    uint32_t bg = 0xFF000000u | ((uint32_t)bgCol.r << 16) | ((uint32_t)bgCol.g << 8) | (uint32_t)bgCol.b;
+    uint32_t ring = 0xFF1E1B18u;
+    double cx = size * 0.5;
+    double cy = size * 0.5;
+    for (int y = 0; y < size; ++y) {
+        for (int x = 0; x < size; ++x) {
+            double dx = (x + 0.5) - cx;
+            double dy = (y + 0.5) - cy;
+            double dist = std::sqrt(dx * dx + dy * dy);
+            if (dist <= (double)radius) {
+                double sat = std::clamp(dist / (double)radius, 0.0, 1.0);
+                double hue = std::atan2(dy, dx) * (180.0 / 3.14159265358979323846);
+                if (hue < 0.0) hue += 360.0;
+                outBuf[(size_t)y * (size_t)size + (size_t)x] = hsvToARGB((float)hue, (float)sat, valV);
+            } else if (dist <= (double)radius + 2.0) {
+                outBuf[(size_t)y * (size_t)size + (size_t)x] = ring;
+            } else {
+                outBuf[(size_t)y * (size_t)size + (size_t)x] = bg;
+            }
+        }
+    }
+}
+
+static void drawPaletteMenuButton(SDL_Renderer* ren, const UiTheme& th, SDL_Rect r, bool active) {
+    drawFlipButton(ren, nullptr, th, r, "", active);
+    // Mini rainbow color wheel glyph on the left + arrow indicator on the right
+    int cx = r.x + 19;
+    int cy = r.y + r.h / 2;
+    for (int dy = -9; dy <= 9; ++dy) {
+        for (int dx = -9; dx <= 9; ++dx) {
+            double d = std::sqrt((double)(dx * dx + dy * dy));
+            if (d <= 8.5) {
+                double sat = d / 8.5;
+                double hue = std::atan2((double)dy, (double)dx) * (180.0 / 3.14159265358979323846);
+                if (hue < 0.0) hue += 360.0;
+                SDL_Color cc = argbToColor(hsvToARGB((float)hue, (float)sat, 1.0f));
+                SDL_SetRenderDrawColor(ren, cc.r, cc.g, cc.b, 255);
+                SDL_RenderDrawPoint(ren, cx + dx, cy + dy);
+            } else if (d <= 9.8) {
+                SDL_SetRenderDrawColor(ren, 30, 27, 24, 255);
+                SDL_RenderDrawPoint(ren, cx + dx, cy + dy);
+            }
+        }
+    }
+    // Small chevron arrow pointing left (open flyout) or right (close flyout)
+    SDL_Color fg = active ? SDL_Color{255, 255, 255, 255} : th.ink;
+    SDL_SetRenderDrawColor(ren, fg.r, fg.g, fg.b, 255);
+    int ax = r.x + 39;
+    if (!active) {
+        // '<' arrow pointing left toward the canvas flyout
+        for (int i = 0; i < 6; ++i) {
+            SDL_RenderDrawLine(ren, ax - 3 + i, cy - i, ax - 2 + i, cy - i);
+            SDL_RenderDrawLine(ren, ax - 3 + i, cy + i, ax - 2 + i, cy + i);
+        }
+    } else {
+        // '>' arrow to collapse
+        for (int i = 0; i < 6; ++i) {
+            SDL_RenderDrawLine(ren, ax + 3 - i, cy - i, ax + 2 - i, cy - i);
+            SDL_RenderDrawLine(ren, ax + 3 - i, cy + i, ax + 2 - i, cy + i);
         }
     }
 }
@@ -1196,6 +1570,14 @@ int main(int, char**) {
     SDL_Texture* botTex = botRen
         ? SDL_CreateTexture(botRen, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, CANVAS_W, CANVAS_H)
         : nullptr;
+    const int WHEEL_SIZE = 160;
+    const int WHEEL_RAD = 75;
+    SDL_Texture* wheelTex = botRen
+        ? SDL_CreateTexture(botRen, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, WHEEL_SIZE, WHEEL_SIZE)
+        : nullptr;
+    std::vector<uint32_t> wheelPixels((size_t)WHEEL_SIZE * (size_t)WHEEL_SIZE, 0);
+    bool wheelTexDirty = true;
+    bool lastWheelDark = false;
 
     Project proj;
     std::string activeProjectName = "autosave.flp";
@@ -1215,24 +1597,40 @@ int main(int, char**) {
     std::vector<UndoEntry> undoStack;
     std::vector<UndoEntry> redoStack;
 
-    // Load/Gallery, Export, Online Hatena, and Touch OSK modal states
+    // Load/Gallery, Export, Online Gallery, Color Picker, and Touch OSK modal states
     bool inGallery = false;
     bool inExportMenu = false;
-    bool inHatena = false;
-    bool inHatenaSetup = false;
+    bool inOnline = false;
+    bool inOnlineSetup = false;
+    bool inOnlineActionMenu = false;
+    int onlineActionSel = 0;
+    bool inColorMenu = false;
+    bool draggingWheel = false;
+    bool draggingVal = false;
+    float wheelH = 30.0f;
+    float wheelS = 1.0f;
+    float wheelV = 1.0f;
+    int selectedCustomSlot = 0;
     int exportSel = 0;
     std::vector<GalleryItem> galleryItems;
 
-    HatenaConfig hatenaCfg = loadHatenaConfig();
-    std::string hatenaSort = "new"; // "new", "top", "mine"
-    std::vector<HatenaPost> hatenaPosts;
-    int hatenaSel = 0;
-    int hatenaScroll = 0;
-    std::string hatenaStatusMsg;
-    Project hatenaPreviewProj;
-    bool hatenaHasPreview = false;
-    int hatenaPreviewFrame = 0;
-    Uint32 hatenaLastFrameMs = SDL_GetTicks();
+    GalleryConfig galleryCfg = loadGalleryConfig();
+    SwatchColor activeSwatch = galleryCfg.recentColors[0];
+    curInk = resolveSwatchToProjectInk(proj, activeSwatch);
+    {
+        uint32_t initRgb = swatchDisplayARGB(activeSwatch, proj.paperDark);
+        argbToHSV(initRgb, wheelH, wheelS, wheelV);
+        if (wheelV < 0.25f) { wheelH = 24.0f; wheelS = 1.0f; wheelV = 1.0f; } // start wheel vivid if initial swatch is black
+    }
+    std::string onlineSort = "new"; // "new", "top", "mine"
+    std::vector<GalleryPost> onlinePosts;
+    int onlineSel = 0;
+    int onlineScroll = 0;
+    std::string onlineStatusMsg;
+    Project onlinePreviewProj;
+    bool onlineHasPreview = false;
+    int onlinePreviewFrame = 0;
+    Uint32 onlineLastFrameMs = SDL_GetTicks();
 
     // Touch On-Screen Keyboard (OSK) state
     enum OskPurpose { OSK_NONE = 0, OSK_TITLE = 1, OSK_NICK = 2, OSK_SERVER = 3 };
@@ -1302,11 +1700,35 @@ int main(int, char**) {
         canvasDirty = true;
     };
 
+    auto selectSwatch = [&](SwatchColor sc, bool promoteToRecent) {
+        activeSwatch = sc;
+        curInk = resolveSwatchToProjectInk(proj, sc);
+        if (tool == TOOL_ERASER) tool = prevNonEraserTool;
+        if (promoteToRecent) {
+            bool already = false;
+            for (int i = 0; i < 4; ++i) {
+                if (swatchesEqual(galleryCfg.recentColors[i], sc)) { already = true; break; }
+            }
+            if (!already) {
+                galleryCfg.recentColors[3] = galleryCfg.recentColors[2];
+                galleryCfg.recentColors[2] = galleryCfg.recentColors[1];
+                galleryCfg.recentColors[1] = galleryCfg.recentColors[0];
+                galleryCfg.recentColors[0] = sc;
+                saveGalleryConfig(galleryCfg);
+            }
+        }
+        uint32_t disp = swatchDisplayARGB(sc, proj.paperDark);
+        argbToHSV(disp, wheelH, wheelS, wheelV);
+        wheelTexDirty = true;
+    };
+
     auto openGallery = [&]() {
         playing = false;
+        inColorMenu = false;
         inExportMenu = false;
-        inHatena = false;
-        inHatenaSetup = false;
+        inOnline = false;
+        inOnlineSetup = false;
+        inOnlineActionMenu = false;
         oskPurpose = OSK_NONE;
         galleryItems = scanProjects();
         gallerySel = 0;
@@ -1317,57 +1739,127 @@ int main(int, char**) {
 
     auto openExportMenu = [&]() {
         playing = false;
+        inColorMenu = false;
         inGallery = false;
-        inHatena = false;
-        inHatenaSetup = false;
+        inOnline = false;
+        inOnlineSetup = false;
+        inOnlineActionMenu = false;
         oskPurpose = OSK_NONE;
         exportSel = proj.modeAnim && proj.frames.size() > 1 ? 1 : 0; // default to GIF for multi-frame anim, PNG otherwise
         inExportMenu = true;
         canvasDirty = true;
     };
 
-    auto refreshHatenaPreview = [&]() {
-        hatenaHasPreview = false;
-        hatenaPreviewFrame = 0;
-        if (hatenaPosts.empty()) { canvasDirty = true; return; }
-        hatenaSel = std::clamp(hatenaSel, 0, (int)hatenaPosts.size() - 1);
-        if (hatenaSel < hatenaScroll) hatenaScroll = hatenaSel;
-        if (hatenaSel >= hatenaScroll + 5) hatenaScroll = hatenaSel - 4;
-        hatenaScroll = std::clamp(hatenaScroll, 0, std::max(0, (int)hatenaPosts.size() - 5));
+    auto refreshOnlinePreview = [&]() {
+        onlineHasPreview = false;
+        onlinePreviewFrame = 0;
+        if (onlinePosts.empty()) { canvasDirty = true; return; }
+        onlineSel = std::clamp(onlineSel, 0, (int)onlinePosts.size() - 1);
+        if (onlineSel < onlineScroll) onlineScroll = onlineSel;
+        if (onlineSel >= onlineScroll + 5) onlineScroll = onlineSel - 4;
+        onlineScroll = std::clamp(onlineScroll, 0, std::max(0, (int)onlinePosts.size() - 5));
         std::string cachedPath;
-        if (hatenaDownloadFlp(hatenaCfg, hatenaPosts[hatenaSel].id, cachedPath) &&
-            loadProjectFile(cachedPath, hatenaPreviewProj)) {
-            hatenaHasPreview = true;
-            hatenaLastFrameMs = SDL_GetTicks();
+        if (galleryDownloadFlp(galleryCfg, onlinePosts[onlineSel].id, cachedPath) &&
+            loadProjectFile(cachedPath, onlinePreviewProj)) {
+            onlineHasPreview = true;
+            onlineLastFrameMs = SDL_GetTicks();
         }
         canvasDirty = true;
     };
 
-    auto refreshHatenaList = [&](const std::string& sortMode) {
-        hatenaSort = sortMode;
-        hatenaStatusMsg = "Loading...";
-        if (hatenaFetchPosts(hatenaCfg, hatenaSort, hatenaPosts)) {
-            hatenaSel = 0;
-            hatenaScroll = 0;
-            hatenaStatusMsg = hatenaPosts.empty() ? "No Flipnotes yet - tap Upload!" : "";
-            refreshHatenaPreview();
+    auto refreshOnlineList = [&](const std::string& sortMode) {
+        onlineSort = sortMode;
+        onlineStatusMsg = "Loading...";
+        if (galleryFetchPosts(galleryCfg, onlineSort, onlinePosts)) {
+            onlineSel = 0;
+            onlineScroll = 0;
+            onlineStatusMsg = onlinePosts.empty() ? "No Flipnotes yet - tap Upload!" : "";
+            refreshOnlinePreview();
         } else {
-            hatenaPosts.clear();
-            hatenaHasPreview = false;
-            hatenaStatusMsg = "Cannot reach server (tap Setup to set URL)";
+            onlinePosts.clear();
+            onlineHasPreview = false;
+            onlineStatusMsg = "Cannot reach server (tap Setup to set URL)";
             canvasDirty = true;
         }
     };
 
-    auto openHatena = [&]() {
+    auto openOnline = [&]() {
         playing = false;
+        inColorMenu = false;
         inGallery = false;
         inExportMenu = false;
-        inHatenaSetup = false;
+        inOnlineSetup = false;
+        inOnlineActionMenu = false;
         oskPurpose = OSK_NONE;
-        inHatena = true;
-        hatenaCfg = loadHatenaConfig();
-        refreshHatenaList(hatenaSort);
+        inOnline = true;
+        galleryCfg = loadGalleryConfig();
+        refreshOnlineList(onlineSort);
+    };
+
+    auto doOnlineSaveFlp = [&]() {
+        if (onlinePosts.empty()) return;
+        const GalleryPost& hp = onlinePosts[onlineSel];
+        std::string cachedPath;
+        if (galleryDownloadFlp(galleryCfg, hp.id, cachedPath)) {
+            Project loaded;
+            if (loadProjectFile(cachedPath, loaded)) {
+                std::string fname = "gallery_" + std::to_string(hp.id) + ".flp";
+                if (saveProjectFile(std::string(PROJECTS_DIR) + "/" + fname, loaded)) {
+                    setToast("Saved: " + fname);
+                } else {
+                    setToast("Save failed!");
+                }
+                return;
+            }
+        }
+        setToast("Download failed!");
+    };
+
+    auto doOnlineRemix = [&]() {
+        if (onlinePosts.empty()) return;
+        const GalleryPost& hp = onlinePosts[onlineSel];
+        std::string cachedPath;
+        if (galleryDownloadFlp(galleryCfg, hp.id, cachedPath)) {
+            Project loaded;
+            if (loadProjectFile(cachedPath, loaded)) {
+                // Clear current working canvas/state and load the Gallery Flipnote directly
+                playing = false;
+                undoStack.clear();
+                redoStack.clear();
+                proj = Project();
+                proj = std::move(loaded);
+                curFrame = 0;
+                curInk = resolveSwatchToProjectInk(proj, activeSwatch);
+                activeProjectName = "gallery_" + std::to_string(hp.id) + ".flp";
+                inOnlineActionMenu = false;
+                inOnline = false;
+                canvasDirty = true;
+                setToast("Remix opened: " + hp.title);
+                return;
+            }
+        }
+        setToast("Download failed!");
+    };
+
+    auto doOnlineToggleStar = [&]() {
+        if (onlinePosts.empty()) return;
+        GalleryPost& hp = onlinePosts[onlineSel];
+        int ns = hp.stars; bool nowStarred = false;
+        if (galleryStarPost(galleryCfg, hp.id, ns, nowStarred)) {
+            hp.stars = ns;
+            hp.starred = nowStarred;
+            setToast(nowStarred ? ("Starred! (* " + std::to_string(ns) + ")")
+                                : ("Star removed (* " + std::to_string(ns) + ")"));
+        } else {
+            setToast("Star failed (offline?)");
+        }
+    };
+
+    auto runOnlineAction = [&](int idx) {
+        inOnlineActionMenu = false;
+        if (idx == 0) doOnlineSaveFlp();
+        else if (idx == 1) doOnlineRemix();
+        else if (idx == 2) doOnlineToggleStar();
     };
 
     auto openOsk = [&](OskPurpose purpose, const std::string& initial) {
@@ -1383,23 +1875,23 @@ int main(int, char**) {
         if (p == OSK_TITLE) {
             if (val.empty()) val = "Untitled";
             std::string newId;
-            if (hatenaUploadFlp(hatenaCfg, proj, val, newId)) {
+            if (galleryUploadFlp(galleryCfg, proj, val, newId)) {
                 setToast("Uploaded! ID #" + newId);
-                refreshHatenaList("new");
+                refreshOnlineList("new");
             } else {
                 setToast("Upload failed! Check Server URL");
             }
         } else if (p == OSK_NICK) {
             if (!val.empty()) {
-                hatenaCfg.nick = val.substr(0, 20);
-                saveHatenaConfig(hatenaCfg);
-                setToast("Nick saved: " + hatenaCfg.nick);
+                galleryCfg.nick = val.substr(0, 20);
+                saveGalleryConfig(galleryCfg);
+                setToast("Nick saved: " + galleryCfg.nick);
             }
         } else if (p == OSK_SERVER) {
             if (!val.empty()) {
                 while (!val.empty() && val.back() == '/') val.pop_back();
-                hatenaCfg.serverUrl = val;
-                saveHatenaConfig(hatenaCfg);
+                galleryCfg.serverUrl = val;
+                saveGalleryConfig(galleryCfg);
                 setToast("Server URL saved");
             }
         }
@@ -1421,9 +1913,9 @@ int main(int, char**) {
     auto runExportFormat = [&](int fmtIdx) {
         std::string outPath;
         bool ok = false;
-        if (fmtIdx == 0) ok = exportFramePng(proj.frames[curFrame], proj.paperDark, outPath);
+        if (fmtIdx == 0) ok = exportFramePng(proj, curFrame, outPath);
         else if (fmtIdx == 1) ok = exportAnimGif(proj, outPath);
-        else if (fmtIdx == 2) ok = exportFrameBmp(proj.frames[curFrame], proj.paperDark, outPath);
+        else if (fmtIdx == 2) ok = exportFrameBmp(proj, curFrame, outPath);
         else if (fmtIdx == 3) ok = exportSpriteSheetPng(proj, outPath);
 
         inExportMenu = false;
@@ -1449,23 +1941,25 @@ int main(int, char**) {
     const SDL_Rect btnLoad{ 356, 6, 56, 34 };
     const SDL_Rect btnSave{ 416, 6, 56, 34 };
     const SDL_Rect btnExp{ 476, 6, 52, 34 };
-    const SDL_Rect btnOnline{ 534, 6, 100, 34 };
+    const SDL_Rect btnOnline{ 532, 6, 64, 34 };
+    const SDL_Rect btnTheme{ 600, 6, 34, 34 };
 
-    // Hatena Online screen buttons
-    const SDL_Rect btnHatBack{ 10, 8, 68, 34 };
-    const SDL_Rect btnHatNew{ 84, 8, 62, 34 };
-    const SDL_Rect btnHatTop{ 150, 8, 62, 34 };
-    const SDL_Rect btnHatMine{ 216, 8, 68, 34 };
-    const SDL_Rect btnHatRef{ 290, 8, 76, 34 };
-    const SDL_Rect btnHatUp{ 372, 8, 126, 34 };
-    const SDL_Rect btnHatSetup{ 504, 8, 126, 34 };
+    // Online Gallery screen buttons
+    const SDL_Rect btnGalOnBack{ 10, 8, 68, 34 };
+    const SDL_Rect btnGalOnNew{ 84, 8, 62, 34 };
+    const SDL_Rect btnGalOnTop{ 150, 8, 62, 34 };
+    const SDL_Rect btnGalOnMine{ 216, 8, 68, 34 };
+    const SDL_Rect btnGalOnRef{ 290, 8, 76, 34 };
+    const SDL_Rect btnGalOnUp{ 372, 8, 120, 34 };
+    const SDL_Rect btnGalOnSetup{ 498, 8, 92, 34 };
+    const SDL_Rect btnGalOnTheme{ 596, 8, 34, 34 };
 
-    const SDL_Rect btnHatStar{ 10, 48, 108, 32 };
-    const SDL_Rect btnHatRemix{ 124, 48, 120, 32 };
-    const SDL_Rect btnHatReport{ 250, 48, 86, 32 };
-    const SDL_Rect btnHatDel{ 342, 48, 70, 32 };
-    const SDL_Rect btnHatPgUp{ 476, 48, 74, 32 };
-    const SDL_Rect btnHatPgDn{ 556, 48, 74, 32 };
+    const SDL_Rect btnGalOnStar{ 10, 48, 108, 32 };
+    const SDL_Rect btnGalOnRemix{ 124, 48, 120, 32 };
+    const SDL_Rect btnGalOnReport{ 250, 48, 86, 32 };
+    const SDL_Rect btnGalOnDel{ 342, 48, 70, 32 };
+    const SDL_Rect btnGalOnPgUp{ 476, 48, 74, 32 };
+    const SDL_Rect btnGalOnPgDn{ 556, 48, 74, 32 };
 
     const SDL_Rect btnSetupServer{ 24, 72, 592, 88 };
     const SDL_Rect btnSetupNick{ 24, 174, 592, 88 };
@@ -1484,13 +1978,14 @@ int main(int, char**) {
     const SDL_Rect btnUndo{ 4, 326, 54, 48 };
     const SDL_Rect btnRedo{ 4, 380, 54, 48 };
 
-    // Right rail: 4 colors + 4 sizes + 4 patterns
+    // Right rail: 4 recently-used colors + dropdown color picker button + 4 sizes + 4 patterns
     const SDL_Rect btnCols[4] = {
-        { 582, 52, 54, 38 },
-        { 582, 94, 54, 38 },
-        { 582, 136, 54, 38 },
-        { 582, 178, 54, 38 }
+        { 582, 48, 54, 31 },
+        { 582, 82, 54, 31 },
+        { 582, 116, 54, 31 },
+        { 582, 150, 54, 31 }
     };
+    const SDL_Rect btnColorMenu{ 582, 185, 54, 34 };
     const SDL_Rect btnSizes[4] = {
         { 582, 226, 25, 34 },
         { 611, 226, 25, 34 },
@@ -1502,6 +1997,43 @@ int main(int, char**) {
         { 611, 312, 25, 42 },
         { 582, 358, 25, 42 },
         { 611, 358, 25, 42 }
+    };
+
+    // Dropdown / Flyout Color Picker panel (anchored right next to the 4-color bar)
+    const SDL_Rect colorMenuRect{ 236, 48, 340, 384 };
+    const SDL_Rect btnColorClose{ 544, 53, 26, 26 };
+    const SDL_Rect wheelRect{ 246, 86, WHEEL_SIZE, WHEEL_SIZE };
+    const SDL_Rect valSliderRect{ 416, 86, 26, WHEEL_SIZE };
+    const SDL_Rect colorPreviewRect{ 452, 86, 116, 44 };
+    const SDL_Rect btnColorUse{ 452, 136, 116, 36 };
+    const SDL_Rect btnColorSaveSlot{ 452, 178, 116, 34 };
+    const SDL_Rect btnColorClearSlot{ 452, 217, 116, 29 };
+    const SDL_Rect btnDefaultCols[4] = {
+        { 312, 256, 58, 32 },
+        { 376, 256, 58, 32 },
+        { 440, 256, 58, 32 },
+        { 504, 256, 58, 32 }
+    };
+    const SDL_Rect btnCustomSlots[8] = {
+        { 246, 322, 76, 44 }, { 328, 322, 76, 44 }, { 410, 322, 76, 44 }, { 492, 322, 76, 44 },
+        { 246, 372, 76, 44 }, { 328, 372, 76, 44 }, { 410, 372, 76, 44 }, { 492, 372, 76, 44 }
+    };
+
+    auto updateWheelFromPoint = [&](int sx, int sy) {
+        double cx = wheelRect.x + wheelRect.w * 0.5;
+        double cy = wheelRect.y + wheelRect.h * 0.5;
+        double dx = sx - cx;
+        double dy = sy - cy;
+        double dist = std::sqrt(dx * dx + dy * dy);
+        wheelS = (float)std::clamp(dist / (double)WHEEL_RAD, 0.0, 1.0);
+        double h = std::atan2(dy, dx) * (180.0 / 3.14159265358979323846);
+        wheelH = (float)wrapDeg360(h);
+    };
+
+    auto updateValFromPoint = [&](int sy) {
+        float t = (float)(sy - valSliderRect.y) / (float)std::max(1, valSliderRect.h);
+        wheelV = std::clamp(1.0f - t, 0.0f, 1.0f);
+        wheelTexDirty = true;
     };
 
     // Bottom bar (Anim mode) with direct FPS - / val / + stepper
@@ -1598,75 +2130,75 @@ int main(int, char**) {
             return;
         }
 
-        if (inHatenaSetup) {
+        if (inOnlineSetup) {
             if (SDL_PointInRect(&p, &btnGalBack) || SDL_PointInRect(&p, &btnSetupDone)) {
-                inHatenaSetup = false;
-                refreshHatenaList(hatenaSort);
+                inOnlineSetup = false;
+                refreshOnlineList(onlineSort);
                 return;
             }
-            if (SDL_PointInRect(&p, &btnSetupServer)) { openOsk(OSK_SERVER, hatenaCfg.serverUrl); return; }
-            if (SDL_PointInRect(&p, &btnSetupNick)) { openOsk(OSK_NICK, hatenaCfg.nick); return; }
+            if (SDL_PointInRect(&p, &btnSetupServer)) { openOsk(OSK_SERVER, galleryCfg.serverUrl); return; }
+            if (SDL_PointInRect(&p, &btnSetupNick)) { openOsk(OSK_NICK, galleryCfg.nick); return; }
             if (SDL_PointInRect(&p, &btnSetupTest)) {
-                if (hatenaTestHealth(hatenaCfg)) setToast("Connected OK: " + hatenaCfg.serverUrl);
-                else setToast("Connection failed: " + hatenaCfg.serverUrl);
+                if (galleryTestHealth(galleryCfg)) setToast("Connected OK: " + galleryCfg.serverUrl);
+                else setToast("Connection failed: " + galleryCfg.serverUrl);
                 return;
             }
             return;
         }
 
-        if (inHatena) {
-            if (SDL_PointInRect(&p, &btnHatBack)) { inHatena = false; canvasDirty = true; return; }
-            if (SDL_PointInRect(&p, &btnHatNew)) { refreshHatenaList("new"); return; }
-            if (SDL_PointInRect(&p, &btnHatTop)) { refreshHatenaList("top"); return; }
-            if (SDL_PointInRect(&p, &btnHatMine)) { refreshHatenaList("mine"); return; }
-            if (SDL_PointInRect(&p, &btnHatRef)) { refreshHatenaList(hatenaSort); return; }
-            if (SDL_PointInRect(&p, &btnHatUp)) { openOsk(OSK_TITLE, "My Flipnote"); return; }
-            if (SDL_PointInRect(&p, &btnHatSetup)) { inHatenaSetup = true; return; }
-            if (SDL_PointInRect(&p, &btnHatPgUp)) { hatenaSel--; refreshHatenaPreview(); return; }
-            if (SDL_PointInRect(&p, &btnHatPgDn)) { hatenaSel++; refreshHatenaPreview(); return; }
+        if (inOnline) {
+            if (inOnlineActionMenu) {
+                const SDL_Rect modalR{ 70, 56, 500, 368 };
+                const SDL_Rect btnActCancel{ 240, 376, 160, 36 };
+                for (int i = 0; i < 3; ++i) {
+                    SDL_Rect optR{ 92, 126 + i * 80, 456, 68 };
+                    if (SDL_PointInRect(&p, &optR)) {
+                        onlineActionSel = i;
+                        runOnlineAction(i);
+                        return;
+                    }
+                }
+                if (SDL_PointInRect(&p, &btnActCancel) || !SDL_PointInRect(&p, &modalR)) {
+                    inOnlineActionMenu = false;
+                }
+                return;
+            }
 
-            if (!hatenaPosts.empty()) {
-                HatenaPost& hp = hatenaPosts[hatenaSel];
-                if (SDL_PointInRect(&p, &btnHatStar)) {
-                    int ns = hp.stars; bool lim = false;
-                    if (hatenaStarPost(hatenaCfg, hp.id, ns, lim)) {
-                        hp.stars = ns;
-                        setToast(lim ? "Max 10 stars given to this Flipnote!" : ("Starred! Total: " + std::to_string(ns)));
-                    } else {
-                        setToast("Star failed (offline?)");
-                    }
+            if (SDL_PointInRect(&p, &btnGalOnBack)) { inOnline = false; canvasDirty = true; return; }
+            if (SDL_PointInRect(&p, &btnGalOnNew)) { refreshOnlineList("new"); return; }
+            if (SDL_PointInRect(&p, &btnGalOnTop)) { refreshOnlineList("top"); return; }
+            if (SDL_PointInRect(&p, &btnGalOnMine)) { refreshOnlineList("mine"); return; }
+            if (SDL_PointInRect(&p, &btnGalOnRef)) { refreshOnlineList(onlineSort); return; }
+            if (SDL_PointInRect(&p, &btnGalOnUp)) { openOsk(OSK_TITLE, "My Flipnote"); return; }
+            if (SDL_PointInRect(&p, &btnGalOnSetup)) { inOnlineSetup = true; return; }
+            if (SDL_PointInRect(&p, &btnGalOnTheme)) {
+                galleryCfg.darkMode = !galleryCfg.darkMode;
+                saveGalleryConfig(galleryCfg);
+                setToast(galleryCfg.darkMode ? "Dark Mode: ON" : "Dark Mode: OFF");
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnGalOnPgUp)) { onlineSel--; refreshOnlinePreview(); return; }
+            if (SDL_PointInRect(&p, &btnGalOnPgDn)) { onlineSel++; refreshOnlinePreview(); return; }
+
+            if (!onlinePosts.empty()) {
+                GalleryPost& hp = onlinePosts[onlineSel];
+                if (SDL_PointInRect(&p, &btnGalOnStar)) {
+                    doOnlineToggleStar();
                     return;
                 }
-                if (SDL_PointInRect(&p, &btnHatRemix)) {
-                    std::string cachedPath;
-                    if (hatenaDownloadFlp(hatenaCfg, hp.id, cachedPath)) {
-                        Project loaded;
-                        if (loadProjectFile(cachedPath, loaded)) {
-                            std::string saveAs = std::string(PROJECTS_DIR) + "/hatena_" + std::to_string(hp.id) + ".flp";
-                            saveProjectFile(saveAs, loaded);
-                            proj = std::move(loaded);
-                            curFrame = 0;
-                            undoStack.clear();
-                            redoStack.clear();
-                            activeProjectName = "hatena_" + std::to_string(hp.id) + ".flp";
-                            inHatena = false;
-                            canvasDirty = true;
-                            setToast("Opened for remix: " + hp.title);
-                        }
-                    } else {
-                        setToast("Download failed!");
-                    }
+                if (SDL_PointInRect(&p, &btnGalOnRemix)) {
+                    doOnlineRemix();
                     return;
                 }
-                if (SDL_PointInRect(&p, &btnHatReport)) {
-                    if (hatenaReportPost(hatenaCfg, hp.id)) setToast("Reported #" + std::to_string(hp.id));
+                if (SDL_PointInRect(&p, &btnGalOnReport)) {
+                    if (galleryReportPost(galleryCfg, hp.id)) setToast("Reported #" + std::to_string(hp.id));
                     else setToast("Report failed");
                     return;
                 }
-                if (SDL_PointInRect(&p, &btnHatDel) && hp.isMine) {
-                    if (hatenaDeletePost(hatenaCfg, hp.id)) {
+                if (SDL_PointInRect(&p, &btnGalOnDel) && hp.isMine) {
+                    if (galleryDeletePost(galleryCfg, hp.id)) {
                         setToast("Deleted #" + std::to_string(hp.id));
-                        refreshHatenaList(hatenaSort);
+                        refreshOnlineList(onlineSort);
                     } else {
                         setToast("Delete failed");
                     }
@@ -1675,10 +2207,15 @@ int main(int, char**) {
             }
             for (int r = 0; r < 5; ++r) {
                 SDL_Rect rowR{ 10, 88 + r * 70, 620, 64 };
-                int idx = hatenaScroll + r;
-                if (idx < (int)hatenaPosts.size() && SDL_PointInRect(&p, &rowR)) {
-                    hatenaSel = idx;
-                    refreshHatenaPreview();
+                int idx = onlineScroll + r;
+                if (idx < (int)onlinePosts.size() && SDL_PointInRect(&p, &rowR)) {
+                    if (onlineSel == idx) {
+                        onlineActionSel = 0;
+                        inOnlineActionMenu = true;
+                    } else {
+                        onlineSel = idx;
+                        refreshOnlinePreview();
+                    }
                     return;
                 }
             }
@@ -1723,6 +2260,7 @@ int main(int, char**) {
                 if (loadProjectFile(galleryItems[gallerySel].fullPath, loaded)) {
                     proj = std::move(loaded);
                     curFrame = 0;
+                    curInk = resolveSwatchToProjectInk(proj, activeSwatch);
                     undoStack.clear();
                     redoStack.clear();
                     activeProjectName = galleryItems[gallerySel].filename;
@@ -1751,6 +2289,7 @@ int main(int, char**) {
                         if (loadProjectFile(galleryItems[gallerySel].fullPath, loaded)) {
                             proj = std::move(loaded);
                             curFrame = 0;
+                            curInk = resolveSwatchToProjectInk(proj, activeSwatch);
                             undoStack.clear();
                             redoStack.clear();
                             activeProjectName = galleryItems[gallerySel].filename;
@@ -1764,6 +2303,82 @@ int main(int, char**) {
                     }
                     return;
                 }
+            }
+            return;
+        }
+
+        // Dropdown Color Picker flyout panel intercepts taps when open
+        if (inColorMenu) {
+            if (SDL_PointInRect(&p, &btnColorMenu) || SDL_PointInRect(&p, &btnColorClose)) {
+                inColorMenu = false;
+                return;
+            }
+            for (int i = 0; i < 4; ++i) {
+                if (SDL_PointInRect(&p, &btnCols[i])) {
+                    selectSwatch(galleryCfg.recentColors[i], false);
+                    return;
+                }
+            }
+            if (SDL_PointInRect(&p, &wheelRect)) {
+                draggingWheel = true;
+                updateWheelFromPoint(tx, ty);
+                return;
+            }
+            if (SDL_PointInRect(&p, &valSliderRect)) {
+                draggingVal = true;
+                updateValFromPoint(ty);
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnColorUse)) {
+                uint32_t picked = hsvToARGB(wheelH, wheelS, wheelV);
+                selectSwatch(SwatchColor{ 0, picked }, true);
+                inColorMenu = false;
+                setToast("Color: #" + argbToHex(picked));
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnColorSaveSlot)) {
+                uint32_t picked = hsvToARGB(wheelH, wheelS, wheelV);
+                galleryCfg.customSlots[selectedCustomSlot] = picked;
+                saveGalleryConfig(galleryCfg);
+                selectSwatch(SwatchColor{ 0, picked }, true);
+                setToast("Saved #" + argbToHex(picked) + " -> Slot " + std::to_string(selectedCustomSlot + 1));
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnColorClearSlot)) {
+                if (galleryCfg.customSlots[selectedCustomSlot] != 0) {
+                    galleryCfg.customSlots[selectedCustomSlot] = 0;
+                    saveGalleryConfig(galleryCfg);
+                    setToast("Cleared Slot " + std::to_string(selectedCustomSlot + 1));
+                }
+                return;
+            }
+            for (int i = 0; i < 4; ++i) {
+                if (SDL_PointInRect(&p, &btnDefaultCols[i])) {
+                    selectSwatch(SwatchColor{ (uint8_t)(i + 1), 0 }, true);
+                    setToast("Selected default color #" + std::to_string(i + 1));
+                    return;
+                }
+            }
+            for (int i = 0; i < 8; ++i) {
+                if (SDL_PointInRect(&p, &btnCustomSlots[i])) {
+                    selectedCustomSlot = i;
+                    if (galleryCfg.customSlots[i] == 0) {
+                        // Empty slot: 1-tap saves current wheel color into this slot and activates it
+                        uint32_t picked = hsvToARGB(wheelH, wheelS, wheelV);
+                        galleryCfg.customSlots[i] = picked;
+                        saveGalleryConfig(galleryCfg);
+                        selectSwatch(SwatchColor{ 0, picked }, true);
+                        setToast("Saved #" + argbToHex(picked) + " -> Slot " + std::to_string(i + 1));
+                    } else {
+                        // Filled slot: select & activate it (user can tap Save Slot to overwrite with wheel color)
+                        selectSwatch(SwatchColor{ 0, galleryCfg.customSlots[i] }, true);
+                        setToast("Slot " + std::to_string(i + 1) + ": #" + argbToHex(galleryCfg.customSlots[i]));
+                    }
+                    return;
+                }
+            }
+            if (!SDL_PointInRect(&p, &colorMenuRect)) {
+                inColorMenu = false;
             }
             return;
         }
@@ -1845,6 +2460,7 @@ int main(int, char**) {
             proj.modeAnim = keepAnim;
             proj.paperDark = keepDark;
             curFrame = 0;
+            curInk = resolveSwatchToProjectInk(proj, activeSwatch);
             playing = false;
             undoStack.clear();
             redoStack.clear();
@@ -1856,7 +2472,13 @@ int main(int, char**) {
         if (SDL_PointInRect(&p, &btnLoad)) { openGallery(); return; }
         if (SDL_PointInRect(&p, &btnSave)) { doSaveProject(); return; }
         if (SDL_PointInRect(&p, &btnExp)) { openExportMenu(); return; }
-        if (SDL_PointInRect(&p, &btnOnline)) { openHatena(); return; }
+        if (SDL_PointInRect(&p, &btnOnline)) { openOnline(); return; }
+        if (SDL_PointInRect(&p, &btnTheme)) {
+            galleryCfg.darkMode = !galleryCfg.darkMode;
+            saveGalleryConfig(galleryCfg);
+            setToast(galleryCfg.darkMode ? "Dark Mode: ON" : "Dark Mode: OFF");
+            return;
+        }
 
         // Left rail: tools & undo/redo
         for (int i = 0; i < 5; ++i) {
@@ -1870,11 +2492,18 @@ int main(int, char**) {
         if (SDL_PointInRect(&p, &btnUndo)) { doUndo(); return; }
         if (SDL_PointInRect(&p, &btnRedo)) { doRedo(); return; }
 
-        // Right rail: colors, sizes, patterns
+        // Right rail: 4 recent colors, color dropdown button, sizes, patterns
+        if (SDL_PointInRect(&p, &btnColorMenu)) {
+            inColorMenu = !inColorMenu;
+            if (inColorMenu) {
+                playing = false;
+                wheelTexDirty = true;
+            }
+            return;
+        }
         for (int i = 0; i < 4; ++i) {
             if (SDL_PointInRect(&p, &btnCols[i])) {
-                curInk = (uint8_t)(i + 1);
-                if (tool == TOOL_ERASER) tool = prevNonEraserTool;
+                selectSwatch(galleryCfg.recentColors[i], false);
                 return;
             }
             if (SDL_PointInRect(&p, &btnSizes[i])) {
@@ -1996,7 +2625,12 @@ int main(int, char**) {
     };
 
     auto handlePointerMove = [&](int tx, int ty) {
-        if (!drawing || inGallery || inExportMenu || inHatena || inHatenaSetup || oskPurpose != OSK_NONE) return;
+        if (inColorMenu) {
+            if (draggingWheel) { updateWheelFromPoint(tx, ty); return; }
+            if (draggingVal) { updateValFromPoint(ty); return; }
+            return;
+        }
+        if (!drawing || inGallery || inExportMenu || inOnline || inOnlineSetup || oskPurpose != OSK_NONE) return;
         int cx = 0, cy = 0;
         screenToCanvasClamped(tx, ty, cx, cy);
         if (tool == TOOL_PEN || tool == TOOL_ERASER) {
@@ -2019,6 +2653,8 @@ int main(int, char**) {
     };
 
     auto handlePointerUp = [&]() {
+        draggingWheel = false;
+        draggingVal = false;
         if (!drawing) return;
         if (tool == TOOL_LINE || tool == TOOL_RECT) {
             pushUndo();
@@ -2045,38 +2681,38 @@ int main(int, char**) {
                     case SDL_CONTROLLER_BUTTON_START:
                         running = false;
                         break;
-                    case SDL_CONTROLLER_BUTTON_B:
+                    // RG DS Plus uses Nintendo layout: physical B (South) == SDL_CONTROLLER_BUTTON_A
+                    case SDL_CONTROLLER_BUTTON_A:
                         if (oskPurpose != OSK_NONE) {
                             oskPurpose = OSK_NONE;
-                        } else if (inHatenaSetup) {
-                            inHatenaSetup = false;
-                            refreshHatenaList(hatenaSort);
-                        } else if (inHatena) {
-                            inHatena = false;
+                        } else if (inOnlineSetup) {
+                            inOnlineSetup = false;
+                            refreshOnlineList(onlineSort);
+                        } else if (inOnlineActionMenu) {
+                            inOnlineActionMenu = false;
+                        } else if (inOnline) {
+                            inOnline = false;
                             canvasDirty = true;
                         } else if (inExportMenu) {
                             inExportMenu = false;
                             canvasDirty = true;
+                        } else if (inColorMenu) {
+                            inColorMenu = false;
                         } else if (inGallery) {
                             inGallery = false;
                             canvasDirty = true;
                         }
                         break;
                     case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:
-                        if (!inGallery && !inExportMenu && !inHatena && oskPurpose == OSK_NONE) doUndo();
+                        if (!inGallery && !inExportMenu && !inOnline && oskPurpose == OSK_NONE) doUndo();
                         break;
                     case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER:
-                        if (!inGallery && !inExportMenu && !inHatena && oskPurpose == OSK_NONE) doRedo();
+                        if (!inGallery && !inExportMenu && !inOnline && oskPurpose == OSK_NONE) doRedo();
                         break;
                     case SDL_CONTROLLER_BUTTON_Y:
-                        if (inHatena && !inHatenaSetup && oskPurpose == OSK_NONE && !hatenaPosts.empty()) {
-                            HatenaPost& hp = hatenaPosts[hatenaSel];
-                            int ns = hp.stars; bool lim = false;
-                            if (hatenaStarPost(hatenaCfg, hp.id, ns, lim)) {
-                                hp.stars = ns;
-                                setToast(lim ? "Max 10 stars given!" : ("Starred! Total: " + std::to_string(ns)));
-                            }
-                        } else if (!inGallery && !inExportMenu && !inHatena && oskPurpose == OSK_NONE) {
+                        if (inOnline && !inOnlineSetup && !inOnlineActionMenu && oskPurpose == OSK_NONE && !onlinePosts.empty()) {
+                            doOnlineToggleStar();
+                        } else if (!inGallery && !inExportMenu && !inOnline && oskPurpose == OSK_NONE) {
                             if (tool == TOOL_ERASER) {
                                 tool = prevNonEraserTool;
                                 setToast(std::string("Tool: ") + TOOL_LABELS[(int)tool]);
@@ -2088,7 +2724,7 @@ int main(int, char**) {
                         }
                         break;
                     case SDL_CONTROLLER_BUTTON_X:
-                        if (!inGallery && !inExportMenu && !inHatena && oskPurpose == OSK_NONE) {
+                        if (!inGallery && !inExportMenu && !inOnline && oskPurpose == OSK_NONE) {
                             if (proj.modeAnim) {
                                 onionSkin = !onionSkin;
                                 setToast(onionSkin ? "Onion Skin: ON" : "Onion Skin: OFF");
@@ -2099,31 +2735,26 @@ int main(int, char**) {
                             canvasDirty = true;
                         }
                         break;
-                    case SDL_CONTROLLER_BUTTON_A:
+                    // RG DS Plus uses Nintendo layout: physical A (East) == SDL_CONTROLLER_BUTTON_B
+                    case SDL_CONTROLLER_BUTTON_B:
                         if (oskPurpose != OSK_NONE) {
                             commitOsk();
-                        } else if (inHatena && !inHatenaSetup && !hatenaPosts.empty()) {
-                            HatenaPost& hp = hatenaPosts[hatenaSel];
-                            std::string cachedPath;
-                            if (hatenaDownloadFlp(hatenaCfg, hp.id, cachedPath)) {
-                                Project loaded;
-                                if (loadProjectFile(cachedPath, loaded)) {
-                                    saveProjectFile(std::string(PROJECTS_DIR) + "/hatena_" + std::to_string(hp.id) + ".flp", loaded);
-                                    proj = std::move(loaded);
-                                    curFrame = 0; undoStack.clear(); redoStack.clear();
-                                    activeProjectName = "hatena_" + std::to_string(hp.id) + ".flp";
-                                    inHatena = false; canvasDirty = true;
-                                    setToast("Opened for remix: " + hp.title);
-                                }
-                            }
+                        } else if (inOnline && inOnlineActionMenu && !onlinePosts.empty()) {
+                            runOnlineAction(onlineActionSel);
+                        } else if (inOnline && !inOnlineSetup && !onlinePosts.empty()) {
+                            onlineActionSel = 0;
+                            inOnlineActionMenu = true;
                         } else if (inExportMenu) {
                             runExportFormat(exportSel);
+                        } else if (inColorMenu) {
+                            inColorMenu = false;
                         } else if (inGallery) {
                             if (!galleryItems.empty()) {
                                 Project loaded;
                                 if (loadProjectFile(galleryItems[gallerySel].fullPath, loaded)) {
                                     proj = std::move(loaded);
                                     curFrame = 0;
+                                    curInk = resolveSwatchToProjectInk(proj, activeSwatch);
                                     undoStack.clear();
                                     redoStack.clear();
                                     activeProjectName = galleryItems[gallerySel].filename;
@@ -2132,69 +2763,85 @@ int main(int, char**) {
                                     setToast("Loaded: " + activeProjectName);
                                 }
                             }
-                        } else if (!inHatena && proj.modeAnim) {
+                        } else if (!inOnline && proj.modeAnim) {
                             playing = !playing;
                             lastPlayStepMs = SDL_GetTicks();
                             canvasDirty = true;
                         }
                         break;
                     case SDL_CONTROLLER_BUTTON_BACK:
-                        if (!inGallery && !inExportMenu && !inHatena && oskPurpose == OSK_NONE) {
+                        if (!inGallery && !inExportMenu && !inOnline && oskPurpose == OSK_NONE) {
                             doSaveProject();
                             runExportFormat(0); // quick PNG export
                         }
                         break;
                     case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
-                        if (!inGallery && !inExportMenu && !inHatena && oskPurpose == OSK_NONE && proj.modeAnim && playing) {
+                        if (!inGallery && !inExportMenu && !inOnline && oskPurpose == OSK_NONE && proj.modeAnim && playing) {
                             if (proj.fpsIdx > 0) proj.fpsIdx--;
                             setToast("Speed: " + std::to_string(FPS_OPTIONS[proj.fpsIdx]) + " FPS");
-                        } else if (!inGallery && !inExportMenu && !inHatena && oskPurpose == OSK_NONE && proj.modeAnim) {
+                        } else if (!inGallery && !inExportMenu && !inOnline && oskPurpose == OSK_NONE && proj.modeAnim) {
                             curFrame = (curFrame - 1 + (int)proj.frames.size()) % (int)proj.frames.size();
                             canvasDirty = true;
-                        } else if (!inGallery && !inExportMenu && !inHatena && oskPurpose == OSK_NONE) {
-                            curInk = (uint8_t)((curInk + 2) % 4 + 1);
+                        } else if (!inGallery && !inExportMenu && !inOnline && !inColorMenu && oskPurpose == OSK_NONE) {
+                            int curSlot = 0;
+                            for (int i = 0; i < 4; ++i) {
+                                if (swatchesEqual(galleryCfg.recentColors[i], activeSwatch)) { curSlot = i; break; }
+                            }
+                            selectSwatch(galleryCfg.recentColors[(curSlot + 3) % 4], false);
                         }
                         break;
                     case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
-                        if (!inGallery && !inExportMenu && !inHatena && oskPurpose == OSK_NONE && proj.modeAnim && playing) {
+                        if (!inGallery && !inExportMenu && !inOnline && oskPurpose == OSK_NONE && proj.modeAnim && playing) {
                             if (proj.fpsIdx < NUM_FPS - 1) proj.fpsIdx++;
                             setToast("Speed: " + std::to_string(FPS_OPTIONS[proj.fpsIdx]) + " FPS");
-                        } else if (!inGallery && !inExportMenu && !inHatena && oskPurpose == OSK_NONE && proj.modeAnim) {
+                        } else if (!inGallery && !inExportMenu && !inOnline && oskPurpose == OSK_NONE && proj.modeAnim) {
                             curFrame = (curFrame + 1) % (int)proj.frames.size();
                             canvasDirty = true;
-                        } else if (!inGallery && !inExportMenu && !inHatena && oskPurpose == OSK_NONE) {
-                            curInk = (uint8_t)((curInk % 4) + 1);
+                        } else if (!inGallery && !inExportMenu && !inOnline && !inColorMenu && oskPurpose == OSK_NONE) {
+                            int curSlot = 0;
+                            for (int i = 0; i < 4; ++i) {
+                                if (swatchesEqual(galleryCfg.recentColors[i], activeSwatch)) { curSlot = i; break; }
+                            }
+                            selectSwatch(galleryCfg.recentColors[(curSlot + 1) % 4], false);
                         }
                         break;
                     case SDL_CONTROLLER_BUTTON_DPAD_UP:
-                        if (inHatena && !inHatenaSetup && oskPurpose == OSK_NONE) {
-                            hatenaSel--;
-                            refreshHatenaPreview();
+                        if (inOnline && inOnlineActionMenu) {
+                            onlineActionSel = (onlineActionSel + 2) % 3;
+                        } else if (inOnline && !inOnlineSetup && oskPurpose == OSK_NONE) {
+                            onlineSel--;
+                            refreshOnlinePreview();
                         } else if (inExportMenu) {
                             exportSel = (exportSel + 3) % 4;
+                        } else if (inColorMenu) {
+                            inColorMenu = false;
                         } else if (inGallery) {
                             gallerySel--;
                             refreshGalleryPreview();
-                        } else if (!inHatena && oskPurpose == OSK_NONE && proj.modeAnim && playing) {
+                        } else if (!inOnline && oskPurpose == OSK_NONE && proj.modeAnim && playing) {
                             if (proj.fpsIdx < NUM_FPS - 1) proj.fpsIdx++;
                             setToast("Speed: " + std::to_string(FPS_OPTIONS[proj.fpsIdx]) + " FPS");
-                        } else if (!inHatena && oskPurpose == OSK_NONE) {
+                        } else if (!inOnline && oskPurpose == OSK_NONE) {
                             sizeIdx = std::min(3, sizeIdx + 1);
                         }
                         break;
                     case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
-                        if (inHatena && !inHatenaSetup && oskPurpose == OSK_NONE) {
-                            hatenaSel++;
-                            refreshHatenaPreview();
+                        if (inOnline && inOnlineActionMenu) {
+                            onlineActionSel = (onlineActionSel + 1) % 3;
+                        } else if (inOnline && !inOnlineSetup && oskPurpose == OSK_NONE) {
+                            onlineSel++;
+                            refreshOnlinePreview();
                         } else if (inExportMenu) {
                             exportSel = (exportSel + 1) % 4;
+                        } else if (inColorMenu) {
+                            inColorMenu = false;
                         } else if (inGallery) {
                             gallerySel++;
                             refreshGalleryPreview();
-                        } else if (!inHatena && oskPurpose == OSK_NONE && proj.modeAnim && playing) {
+                        } else if (!inOnline && oskPurpose == OSK_NONE && proj.modeAnim && playing) {
                             if (proj.fpsIdx > 0) proj.fpsIdx--;
                             setToast("Speed: " + std::to_string(FPS_OPTIONS[proj.fpsIdx]) + " FPS");
-                        } else if (!inHatena && oskPurpose == OSK_NONE) {
+                        } else if (!inOnline && oskPurpose == OSK_NONE) {
                             sizeIdx = std::max(0, sizeIdx - 1);
                         }
                         break;
@@ -2228,14 +2875,14 @@ int main(int, char**) {
         }
 
         Uint32 now = SDL_GetTicks();
-        if (inHatena && hatenaHasPreview && hatenaPreviewProj.frames.size() > 1) {
-            Uint32 stepMs = (Uint32)(1000 / FPS_OPTIONS[hatenaPreviewProj.fpsIdx]);
-            if (now - hatenaLastFrameMs >= stepMs) {
-                hatenaLastFrameMs = now;
-                hatenaPreviewFrame = (hatenaPreviewFrame + 1) % (int)hatenaPreviewProj.frames.size();
+        if (inOnline && onlineHasPreview && onlinePreviewProj.frames.size() > 1) {
+            Uint32 stepMs = (Uint32)(1000 / FPS_OPTIONS[onlinePreviewProj.fpsIdx]);
+            if (now - onlineLastFrameMs >= stepMs) {
+                onlineLastFrameMs = now;
+                onlinePreviewFrame = (onlinePreviewFrame + 1) % (int)onlinePreviewProj.frames.size();
                 canvasDirty = true;
             }
-        } else if (playing && proj.modeAnim && proj.frames.size() > 1 && !inGallery && !inExportMenu && !inHatena) {
+        } else if (playing && proj.modeAnim && proj.frames.size() > 1 && !inGallery && !inExportMenu && !inOnline) {
             Uint32 stepMs = (Uint32)(1000 / FPS_OPTIONS[proj.fpsIdx]);
             if (now - lastPlayStepMs >= stepMs) {
                 lastPlayStepMs = now;
@@ -2249,13 +2896,13 @@ int main(int, char**) {
             canvasDirty = false;
             const FrameData* shapePrev = (drawing && (tool == TOOL_LINE || tool == TOOL_RECT)) ? &shapePreviewFrame : nullptr;
 
-            if (inHatena && hatenaHasPreview && !hatenaPreviewProj.frames.empty()) {
-                int hf = std::clamp(hatenaPreviewFrame, 0, (int)hatenaPreviewProj.frames.size() - 1);
-                renderFrameToPixels(topPixels, hatenaPreviewProj.frames[hf], nullptr, hatenaPreviewProj.paperDark, false, nullptr);
+            if (inOnline && onlineHasPreview && !onlinePreviewProj.frames.empty()) {
+                int hf = std::clamp(onlinePreviewFrame, 0, (int)onlinePreviewProj.frames.size() - 1);
+                renderFrameToPixels(topPixels, onlinePreviewProj, onlinePreviewProj.frames[hf], nullptr, false, nullptr);
             } else if (inGallery && galleryHasPreview) {
-                renderFrameToPixels(topPixels, galleryPreviewProj.frames[0], nullptr, galleryPreviewProj.paperDark, false, nullptr);
+                renderFrameToPixels(topPixels, galleryPreviewProj, galleryPreviewProj.frames[0], nullptr, false, nullptr);
             } else {
-                renderFrameToPixels(topPixels, proj.frames[curFrame], nullptr, proj.paperDark, false, shapePrev);
+                renderFrameToPixels(topPixels, proj, proj.frames[curFrame], nullptr, false, shapePrev);
             }
             SDL_UpdateTexture(topTex, nullptr, topPixels.data(), CANVAS_W * (int)sizeof(uint32_t));
 
@@ -2264,23 +2911,21 @@ int main(int, char**) {
                 if (proj.modeAnim && onionSkin && !playing && curFrame > 0) {
                     onionPrev = &proj.frames[curFrame - 1];
                 }
-                renderFrameToPixels(botPixels, proj.frames[curFrame], onionPrev, proj.paperDark, !proj.modeAnim && showGrid, shapePrev);
+                renderFrameToPixels(botPixels, proj, proj.frames[curFrame], onionPrev, !proj.modeAnim && showGrid, shapePrev);
                 SDL_UpdateTexture(botTex, nullptr, botPixels.data(), CANVAS_W * (int)sizeof(uint32_t));
             }
         }
 
+        UiTheme th = makeUiTheme(galleryCfg.darkMode);
         SDL_Color white{255, 253, 247, 255};
-        SDL_Color ink{30, 27, 24, 255};
-        SDL_Color muted{108, 101, 90, 255};
+        SDL_Color darkEdge{24, 22, 20, 255};
         SDL_Color orange{255, 107, 0, 255};
         SDL_Color green{24, 168, 73, 255};
-        SDL_Color gold{255, 188, 16, 255};
-        SDL_Color hatenaBlue{30, 107, 240, 255};
-        SDL_Color creamCard{255, 253, 247, 255};
-        SDL_Color warmTint{255, 242, 214, 255};
+        SDL_Color gold{255, 202, 40, 255};
+        SDL_Color galleryBlue{30, 107, 240, 255};
 
-        // --- TOP SCREEN: Classic Nintendo DSi Flipnote Studio Theatre ---
-        drawDeskBackground(topRen);
+        // --- TOP SCREEN: Flipbook Theatre Preview ---
+        drawDeskBackground(topRen, th);
 
         // Signature Flipnote Orange top banner with notebook binding rings & thick black edge
         SDL_Rect topHdr{ 0, 0, UI_W, 42 };
@@ -2292,20 +2937,20 @@ int main(int, char**) {
             SDL_RenderFillRect(topRen, &ring);
         }
         SDL_Rect hdrEdge{ 0, 39, UI_W, 3 };
-        SDL_SetRenderDrawColor(topRen, ink.r, ink.g, ink.b, 255);
+        SDL_SetRenderDrawColor(topRen, darkEdge.r, darkEdge.g, darkEdge.b, 255);
         SDL_RenderFillRect(topRen, &hdrEdge);
 
         drawPolandballIcon(topRen, 12, 10);
-        drawText(topRen, fontBig, "RGDS Flipnote", 46, 11, ink);
+        drawText(topRen, fontBig, "RGDS Flipnote", 46, 11, darkEdge);
         drawText(topRen, fontBig, "RGDS Flipnote", 44, 9, white);
 
         std::ostringstream sMode;
-        if (inHatena) {
-            if (!hatenaPosts.empty() && hatenaHasPreview) {
-                const HatenaPost& hp = hatenaPosts[hatenaSel];
-                sMode << "HATENA  * " << hp.stars << " | " << hp.frames << "f " << hp.fps << "fps";
+        if (inOnline) {
+            if (!onlinePosts.empty() && onlineHasPreview) {
+                const GalleryPost& hp = onlinePosts[onlineSel];
+                sMode << "GALLERY  * " << hp.stars << " | " << hp.frames << "f " << hp.fps << "fps";
             } else {
-                sMode << "HATENA ONLINE";
+                sMode << "ONLINE GALLERY";
             }
         } else if (inExportMenu) {
             sMode << "EXPORT FORMAT";
@@ -2318,14 +2963,15 @@ int main(int, char**) {
         } else {
             sMode << "PAINT | 256x192";
         }
-        // Crisp white DSi mode pill in top header
+        // Crisp mode pill in top header
         int mw = 0, mh = 0;
         if (fontSmall) TTF_SizeUTF8(fontSmall, sMode.str().c_str(), &mw, &mh);
         SDL_Rect modePill{ 226, 9, std::min(220, mw + 18), 24 };
-        SDL_SetRenderDrawColor(topRen, playing ? green.r : white.r, playing ? green.g : white.g, playing ? green.b : white.b, 255);
+        SDL_Color pillBg = playing ? green : th.cardBg;
+        SDL_SetRenderDrawColor(topRen, pillBg.r, pillBg.g, pillBg.b, 255);
         SDL_RenderFillRect(topRen, &modePill);
-        drawThickBorder(topRen, modePill, ink, 2);
-        drawTextCentered(topRen, fontSmall, sMode.str(), modePill, playing ? white : ink);
+        drawThickBorder(topRen, modePill, darkEdge, 2);
+        drawTextCentered(topRen, fontSmall, sMode.str(), modePill, playing ? white : th.ink);
 
         {
             int fw = 0, fh = 0;
@@ -2333,27 +2979,27 @@ int main(int, char**) {
             drawText(topRen, fontTiny, activeProjectName, std::max(452, UI_W - 10 - fw), 14, white);
         }
 
-        // Clean 512x384 Flipnote notebook page with hard DSi drop shadow + 3px ink border
+        // Clean 512x384 Flipnote notebook page with hard drop shadow + 3px border
         SDL_Rect topShadow{ 66, 51, 516, 388 };
-        SDL_SetRenderDrawColor(topRen, 192, 182, 162, 255);
+        SDL_SetRenderDrawColor(topRen, th.shadow.r, th.shadow.g, th.shadow.b, 255);
         SDL_RenderFillRect(topRen, &topShadow);
         SDL_Rect topBorder{ 61, 45, 518, 390 };
-        SDL_SetRenderDrawColor(topRen, ink.r, ink.g, ink.b, 255);
+        SDL_SetRenderDrawColor(topRen, th.border.r, th.border.g, th.border.b, 255);
         SDL_RenderFillRect(topRen, &topBorder);
         SDL_Rect topArt{ 64, 48, 512, 384 };
         SDL_RenderCopy(topRen, topTex, nullptr, &topArt);
 
         // Timeline progress bar under preview in Anim mode
-        if (proj.modeAnim && !inGallery && !inHatena) {
+        if (proj.modeAnim && !inGallery && !inOnline) {
             SDL_Rect barBg{ 64, 439, 512, 8 };
-            SDL_SetRenderDrawColor(topRen, 255, 253, 247, 255);
+            SDL_SetRenderDrawColor(topRen, th.cardBg.r, th.cardBg.g, th.cardBg.b, 255);
             SDL_RenderFillRect(topRen, &barBg);
             int segW = std::max(10, 512 / (int)proj.frames.size());
             int segX = 64 + (int)((double)curFrame / std::max(1, (int)proj.frames.size()) * 512.0);
             SDL_Rect barFg{ segX, 439, std::min(segW, 576 - segX), 8 };
             SDL_SetRenderDrawColor(topRen, playing ? green.r : orange.r, playing ? green.g : orange.g, playing ? green.b : orange.b, 255);
             SDL_RenderFillRect(topRen, &barFg);
-            SDL_SetRenderDrawColor(topRen, ink.r, ink.g, ink.b, 255);
+            SDL_SetRenderDrawColor(topRen, th.border.r, th.border.g, th.border.b, 255);
             SDL_RenderDrawRect(topRen, &barBg);
         }
 
@@ -2362,32 +3008,34 @@ int main(int, char**) {
             SDL_Rect tPill{ 16, 449, 608, 26 };
             SDL_SetRenderDrawColor(topRen, orange.r, orange.g, orange.b, 255);
             SDL_RenderFillRect(topRen, &tPill);
-            drawThickBorder(topRen, tPill, ink, 2);
+            drawThickBorder(topRen, tPill, darkEdge, 2);
             drawTextCentered(topRen, fontSmall, toastText, tPill, white);
-        } else if (inHatena && !hatenaPosts.empty()) {
-            const HatenaPost& hp = hatenaPosts[hatenaSel];
+        } else if (inOnline && inOnlineActionMenu && !onlinePosts.empty()) {
+            drawText(topRen, fontSmall, "Up/Down: Choose option   |   A / Tap: Confirm   |   B: Cancel", 20, 453, th.ink);
+        } else if (inOnline && !onlinePosts.empty()) {
+            const GalleryPost& hp = onlinePosts[onlineSel];
             std::ostringstream sInfo;
-            sInfo << hp.title << "  by " << hp.author << "   |   A: Remix   Y: Star   B: Back";
-            drawText(topRen, fontSmall, sInfo.str(), 20, 453, ink);
+            sInfo << hp.title << "  by " << hp.author << "   |   A: Menu   Y: " << (hp.starred ? "Unstar" : "Star") << "   B: Back";
+            drawText(topRen, fontSmall, sInfo.str(), 20, 453, th.ink);
         } else {
-            drawText(topRen, fontSmall, "L:Undo  R:Redo  Y:Eraser  X:Onion/Grid  A:Play  SEL:Save  START:Exit", 20, 453, muted);
+            drawText(topRen, fontSmall, "L:Undo  R:Redo  Y:Eraser  X:Onion/Grid  A:Play  SEL:Save  START:Exit", 20, 453, th.muted);
         }
         SDL_RenderPresent(topRen);
 
-        // --- BOTTOM SCREEN: Classic DSi Flipnote Studio Touch Editor ---
+        // --- BOTTOM SCREEN: Flipbook Touch Editor ---
         if (botRen) {
-            drawDeskBackground(botRen);
+            drawDeskBackground(botRen, th);
 
             if (oskPurpose != OSK_NONE) {
                 const char* oskHdr = (oskPurpose == OSK_TITLE) ? "Enter Flipnote Title (Upload)"
-                    : ((oskPurpose == OSK_NICK) ? "Enter Your Nickname" : "Enter Hatena Server URL");
-                drawText(botRen, fontBig, oskHdr, 20, 14, ink);
+                    : ((oskPurpose == OSK_NICK) ? "Enter Your Nickname" : "Enter Gallery Server URL");
+                drawText(botRen, fontBig, oskHdr, 20, 14, th.ink);
 
                 SDL_Rect inpBox{ 16, 52, 608, 56 };
-                SDL_SetRenderDrawColor(botRen, creamCard.r, creamCard.g, creamCard.b, 255);
+                SDL_SetRenderDrawColor(botRen, th.cardBg.r, th.cardBg.g, th.cardBg.b, 255);
                 SDL_RenderFillRect(botRen, &inpBox);
                 drawThickBorder(botRen, inpBox, orange, 3);
-                drawText(botRen, fontBig, oskBuffer + "_", 28, 66, ink);
+                drawText(botRen, fontBig, oskBuffer + "_", 28, 66, th.ink);
 
                 static const char* ROWS_LO[4] = {
                     "1234567890",
@@ -2405,102 +3053,166 @@ int main(int, char**) {
                 for (int r = 0; r < 4; ++r) {
                     for (int c = 0; c < 10; ++c) {
                         SDL_Rect kr{ 16 + c * 61, 132 + r * 58, 57, 52 };
-                        drawFlipButton(botRen, fontBig, kr, std::string(1, rows[r][c]), false);
+                        drawFlipButton(botRen, fontBig, th, kr, std::string(1, rows[r][c]), false);
                     }
                 }
-                drawFlipButton(botRen, fontMed, { 16, 372, 92, 48 }, oskUpper ? "SHIFT*" : "Shift", oskUpper);
-                drawFlipButton(botRen, fontMed, { 114, 372, 174, 48 }, "Space", false, oskPurpose != OSK_SERVER);
-                drawFlipButton(botRen, fontMed, { 294, 372, 102, 48 }, "Del", false);
-                drawFlipButton(botRen, fontMed, { 402, 372, 106, 48 }, "Cancel", false);
-                drawFlipButton(botRen, fontMed, { 514, 372, 110, 48 }, oskPurpose == OSK_TITLE ? "Send!" : "OK", true, true, green);
-                drawText(botRen, fontSmall, "Tap keys to type  |  A: Confirm  |  B: Cancel", 20, 444, muted);
-            } else if (inHatenaSetup) {
-                drawFlipButton(botRen, fontMed, btnGalBack, "Back", false);
-                drawText(botRen, fontBig, "Hatena Server Setup", 124, 17, ink);
+                drawFlipButton(botRen, fontMed, th, { 16, 372, 92, 48 }, oskUpper ? "SHIFT*" : "Shift", oskUpper);
+                drawFlipButton(botRen, fontMed, th, { 114, 372, 174, 48 }, "Space", false, oskPurpose != OSK_SERVER);
+                drawFlipButton(botRen, fontMed, th, { 294, 372, 102, 48 }, "Del", false);
+                drawFlipButton(botRen, fontMed, th, { 402, 372, 106, 48 }, "Cancel", false);
+                drawFlipButton(botRen, fontMed, th, { 514, 372, 110, 48 }, oskPurpose == OSK_TITLE ? "Send!" : "OK", true, true, green);
+                drawText(botRen, fontSmall, "Tap keys to type  |  A: Confirm  |  B: Cancel", 20, 444, th.muted);
+            } else if (inOnlineSetup) {
+                drawFlipButton(botRen, fontMed, th, btnGalBack, "Back", false);
+                drawText(botRen, fontBig, "Online Gallery Setup", 124, 17, th.ink);
 
                 auto drawCfgCard = [&](SDL_Rect r, const char* lbl, const std::string& val, SDL_Color accent) {
                     SDL_Rect sh{ r.x + 3, r.y + 3, r.w, r.h };
-                    SDL_SetRenderDrawColor(botRen, 192, 182, 162, 255);
+                    SDL_SetRenderDrawColor(botRen, th.shadow.r, th.shadow.g, th.shadow.b, 255);
                     SDL_RenderFillRect(botRen, &sh);
-                    SDL_SetRenderDrawColor(botRen, creamCard.r, creamCard.g, creamCard.b, 255);
+                    SDL_SetRenderDrawColor(botRen, th.cardBg.r, th.cardBg.g, th.cardBg.b, 255);
                     SDL_RenderFillRect(botRen, &r);
                     SDL_Rect stripe{ r.x, r.y, 8, r.h };
                     SDL_SetRenderDrawColor(botRen, accent.r, accent.g, accent.b, 255);
                     SDL_RenderFillRect(botRen, &stripe);
-                    drawThickBorder(botRen, r, ink, 2);
+                    drawThickBorder(botRen, r, th.border, 2);
                     drawText(botRen, fontSmall, lbl, r.x + 20, r.y + 12, accent);
-                    drawText(botRen, fontBig, val, r.x + 20, r.y + 42, ink);
+                    drawText(botRen, fontBig, val, r.x + 20, r.y + 42, th.ink);
                 };
-                drawCfgCard(btnSetupServer, "Server URL (tap to edit)", hatenaCfg.serverUrl, hatenaBlue);
-                drawCfgCard(btnSetupNick, "Your Nickname (tap to edit)", hatenaCfg.nick, orange);
-                drawFlipButton(botRen, fontMed, btnSetupTest, "Test Connection", true, true, hatenaBlue);
-                drawFlipButton(botRen, fontMed, btnSetupDone, "Save & Browse", true, true, green);
-                drawText(botRen, fontSmall, "Device ID: " + hatenaCfg.deviceId + "  (saved in hatena.conf)", 24, 362, muted);
-            } else if (inHatena) {
-                drawFlipButton(botRen, fontSmall, btnHatBack, "Back", false);
-                drawFlipButton(botRen, fontSmall, btnHatNew, "New", hatenaSort == "new", true, orange);
-                drawFlipButton(botRen, fontSmall, btnHatTop, "Top *", hatenaSort == "top", true, orange);
-                drawFlipButton(botRen, fontSmall, btnHatMine, "Mine", hatenaSort == "mine", true, orange);
-                drawFlipButton(botRen, fontSmall, btnHatRef, "Reload", false);
-                drawFlipButton(botRen, fontSmall, btnHatUp, "+ Upload", true, true, green);
-                drawFlipButton(botRen, fontSmall, btnHatSetup, "Setup", false);
+                drawCfgCard(btnSetupServer, "Server URL (tap to edit)", galleryCfg.serverUrl, galleryBlue);
+                drawCfgCard(btnSetupNick, "Your Nickname (tap to edit)", galleryCfg.nick, orange);
+                drawFlipButton(botRen, fontMed, th, btnSetupTest, "Test Connection", true, true, galleryBlue);
+                drawFlipButton(botRen, fontMed, th, btnSetupDone, "Save & Browse", true, true, green);
+                drawText(botRen, fontSmall, "Device ID: " + galleryCfg.deviceId + "  (saved locally)", 24, 362, th.muted);
+            } else if (inOnline) {
+                drawFlipButton(botRen, fontSmall, th, btnGalOnBack, "Back", false);
+                drawFlipButton(botRen, fontSmall, th, btnGalOnNew, "New", onlineSort == "new", true, orange);
+                drawFlipButton(botRen, fontSmall, th, btnGalOnTop, "Top *", onlineSort == "top", true, orange);
+                drawFlipButton(botRen, fontSmall, th, btnGalOnMine, "Mine", onlineSort == "mine", true, orange);
+                drawFlipButton(botRen, fontSmall, th, btnGalOnRef, "Reload", false);
+                drawFlipButton(botRen, fontSmall, th, btnGalOnUp, "+ Upload", true, true, green);
+                drawFlipButton(botRen, fontSmall, th, btnGalOnSetup, "Setup", false);
+                drawThemeButton(botRen, th, btnGalOnTheme);
 
-                bool hasPost = !hatenaPosts.empty();
-                bool isMine = hasPost && hatenaPosts[hatenaSel].isMine;
-                drawFlipButton(botRen, fontSmall, btnHatStar, "* Star", hasPost, hasPost, gold);
-                drawFlipButton(botRen, fontSmall, btnHatRemix, "Open / Remix", hasPost, hasPost, hatenaBlue);
-                drawFlipButton(botRen, fontSmall, btnHatReport, "Report", false, hasPost);
-                drawFlipButton(botRen, fontSmall, btnHatDel, "Del", false, isMine);
-                drawFlipButton(botRen, fontSmall, btnHatPgUp, "Up", false, hasPost);
-                drawFlipButton(botRen, fontSmall, btnHatPgDn, "Down", false, hasPost);
+                bool hasPost = !onlinePosts.empty();
+                bool isMine = hasPost && onlinePosts[onlineSel].isMine;
+                bool isStarred = hasPost && onlinePosts[onlineSel].starred;
+                drawFlipButton(botRen, fontSmall, th, btnGalOnStar, isStarred ? "* Unstar" : "* Star", isStarred, hasPost, gold);
+                drawFlipButton(botRen, fontSmall, th, btnGalOnRemix, "Open / Remix", hasPost, hasPost, galleryBlue);
+                drawFlipButton(botRen, fontSmall, th, btnGalOnReport, "Report", false, hasPost);
+                drawFlipButton(botRen, fontSmall, th, btnGalOnDel, "Del", false, isMine);
+                drawFlipButton(botRen, fontSmall, th, btnGalOnPgUp, "Up", false, hasPost);
+                drawFlipButton(botRen, fontSmall, th, btnGalOnPgDn, "Down", false, hasPost);
 
-                if (hatenaPosts.empty()) {
+                if (onlinePosts.empty()) {
                     SDL_Rect eCard{ 24, 140, 592, 160 };
-                    SDL_SetRenderDrawColor(botRen, creamCard.r, creamCard.g, creamCard.b, 255);
+                    SDL_SetRenderDrawColor(botRen, th.cardBg.r, th.cardBg.g, th.cardBg.b, 255);
                     SDL_RenderFillRect(botRen, &eCard);
-                    drawThickBorder(botRen, eCard, ink, 2);
-                    drawText(botRen, fontMed, hatenaStatusMsg.empty() ? "No Flipnotes found." : hatenaStatusMsg, 44, 174, orange);
-                    drawText(botRen, fontSmall, "Server: " + hatenaCfg.serverUrl, 44, 212, ink);
-                    drawText(botRen, fontSmall, "Tap Setup to enter your Proxmox / Cloudflare server URL.", 44, 242, muted);
+                    drawThickBorder(botRen, eCard, th.border, 2);
+                    drawText(botRen, fontMed, onlineStatusMsg.empty() ? "No Flipnotes found." : onlineStatusMsg, 44, 174, orange);
+                    drawText(botRen, fontSmall, "Server: " + galleryCfg.serverUrl, 44, 212, th.ink);
+                    drawText(botRen, fontSmall, "Tap Setup to enter your Gallery server URL.", 44, 242, th.muted);
                 } else {
                     for (int r = 0; r < 5; ++r) {
-                        int idx = hatenaScroll + r;
-                        if (idx >= (int)hatenaPosts.size()) break;
-                        const HatenaPost& hp = hatenaPosts[idx];
-                        bool isSel = (idx == hatenaSel);
+                        int idx = onlineScroll + r;
+                        if (idx >= (int)onlinePosts.size()) break;
+                        const GalleryPost& hp = onlinePosts[idx];
+                        bool isSel = (idx == onlineSel);
                         SDL_Rect rowR{ 10, 88 + r * 70, 620, 64 };
                         SDL_Rect sh{ rowR.x + 2, rowR.y + 2, rowR.w, rowR.h };
-                        SDL_SetRenderDrawColor(botRen, 192, 182, 162, 255);
+                        SDL_SetRenderDrawColor(botRen, th.shadow.r, th.shadow.g, th.shadow.b, 255);
                         SDL_RenderFillRect(botRen, &sh);
-                        SDL_SetRenderDrawColor(botRen, isSel ? warmTint.r : creamCard.r, isSel ? warmTint.g : creamCard.g, isSel ? warmTint.b : creamCard.b, 255);
+                        SDL_Color rBg = isSel ? th.cardSelBg : th.cardBg;
+                        SDL_SetRenderDrawColor(botRen, rBg.r, rBg.g, rBg.b, 255);
                         SDL_RenderFillRect(botRen, &rowR);
                         SDL_Rect stripe{ rowR.x, rowR.y, 6, rowR.h };
-                        SDL_SetRenderDrawColor(botRen, isSel ? orange.r : hatenaBlue.r, isSel ? orange.g : hatenaBlue.g, isSel ? orange.b : hatenaBlue.b, 255);
+                        SDL_SetRenderDrawColor(botRen, isSel ? orange.r : galleryBlue.r, isSel ? orange.g : galleryBlue.g, isSel ? orange.b : galleryBlue.b, 255);
                         SDL_RenderFillRect(botRen, &stripe);
-                        drawThickBorder(botRen, rowR, ink, 2);
+                        drawThickBorder(botRen, rowR, isSel ? orange : th.border, 2);
 
-                        drawText(botRen, fontMed, hp.title, rowR.x + 16, rowR.y + 10, ink);
-                        std::string starStr = "* " + std::to_string(hp.stars);
+                        drawText(botRen, fontMed, hp.title, rowR.x + 16, rowR.y + 10, th.ink);
+                        std::string starStr = (hp.starred ? "* " : "o ") + std::to_string(hp.stars);
                         int sw = 0, sh2 = 0;
                         if (fontMed) TTF_SizeUTF8(fontMed, starStr.c_str(), &sw, &sh2);
                         SDL_Rect sPill{ rowR.x + rowR.w - 28 - sw, rowR.y + 8, sw + 18, 24 };
-                        SDL_SetRenderDrawColor(botRen, 255, 240, 175, 255);
+                        SDL_Color spBg = hp.starred ? th.starPillHotBg : th.starPillBg;
+                        SDL_Color spTxt = hp.starred ? th.starPillHotTxt : th.starPillTxt;
+                        SDL_SetRenderDrawColor(botRen, spBg.r, spBg.g, spBg.b, 255);
                         SDL_RenderFillRect(botRen, &sPill);
-                        SDL_SetRenderDrawColor(botRen, ink.r, ink.g, ink.b, 255);
+                        SDL_SetRenderDrawColor(botRen, th.border.r, th.border.g, th.border.b, 255);
                         SDL_RenderDrawRect(botRen, &sPill);
-                        drawTextCentered(botRen, fontSmall, starStr, sPill, SDL_Color{140, 82, 0, 255});
+                        drawTextCentered(botRen, fontSmall, starStr, sPill, spTxt);
 
                         std::ostringstream sub;
                         sub << "by " << hp.author << "   |   " << hp.frames << "f @ " << hp.fps << " FPS";
                         if (hp.isMine) sub << "   [MINE]";
-                        drawText(botRen, fontSmall, sub.str(), rowR.x + 16, rowR.y + 38, muted);
+                        drawText(botRen, fontSmall, sub.str(), rowR.x + 16, rowR.y + 38, th.muted);
                     }
                 }
-                std::string foot = "Nick: " + hatenaCfg.nick + "  |  " + hatenaCfg.serverUrl;
-                drawText(botRen, fontTiny, foot, 14, 452, muted);
+                std::string foot = "Nick: " + galleryCfg.nick + "  |  " + galleryCfg.serverUrl;
+                drawText(botRen, fontTiny, foot, 14, 452, th.muted);
+
+                if (inOnlineActionMenu && !onlinePosts.empty()) {
+                    const GalleryPost& hp = onlinePosts[onlineSel];
+                    SDL_SetRenderDrawBlendMode(botRen, SDL_BLENDMODE_BLEND);
+                    SDL_Rect dim{ 0, 0, UI_W, UI_H };
+                    SDL_SetRenderDrawColor(botRen, 12, 13, 18, 165);
+                    SDL_RenderFillRect(botRen, &dim);
+                    SDL_SetRenderDrawBlendMode(botRen, SDL_BLENDMODE_NONE);
+
+                    const SDL_Rect modalR{ 70, 56, 500, 368 };
+                    SDL_Rect mSh{ modalR.x + 5, modalR.y + 5, modalR.w, modalR.h };
+                    SDL_SetRenderDrawColor(botRen, darkEdge.r, darkEdge.g, darkEdge.b, 255);
+                    SDL_RenderFillRect(botRen, &mSh);
+                    SDL_SetRenderDrawColor(botRen, th.cardBg.r, th.cardBg.g, th.cardBg.b, 255);
+                    SDL_RenderFillRect(botRen, &modalR);
+                    drawThickBorder(botRen, modalR, orange, 3);
+
+                    SDL_Rect mHdr{ modalR.x, modalR.y, modalR.w, 54 };
+                    SDL_SetRenderDrawColor(botRen, orange.r, orange.g, orange.b, 255);
+                    SDL_RenderFillRect(botRen, &mHdr);
+                    SDL_Rect mHdrLine{ modalR.x, modalR.y + 52, modalR.w, 2 };
+                    SDL_SetRenderDrawColor(botRen, darkEdge.r, darkEdge.g, darkEdge.b, 255);
+                    SDL_RenderFillRect(botRen, &mHdrLine);
+                    drawText(botRen, fontBig, hp.title, modalR.x + 16, modalR.y + 7, white);
+                    drawText(botRen, fontSmall, "by " + hp.author + "   |   " + std::to_string(hp.frames) + "f @ " + std::to_string(hp.fps) + " FPS", modalR.x + 16, modalR.y + 32, white);
+
+                    const char* actTitles[3] = {
+                        "Save .flp",
+                        "Remix",
+                        hp.starred ? "* Unstar" : "* Star"
+                    };
+                    std::string actDescs[3] = {
+                        "Save copy to projects/gallery_" + std::to_string(hp.id) + ".flp (keep canvas)",
+                        "Clear current canvas and open this Flipnote to edit",
+                        hp.starred ? ("Remove your star (current: * " + std::to_string(hp.stars) + ")")
+                                   : ("Give 1 star (current: * " + std::to_string(hp.stars) + ")")
+                    };
+                    SDL_Color actCols[3] = { green, galleryBlue, gold };
+
+                    for (int i = 0; i < 3; ++i) {
+                        SDL_Rect optR{ 92, 126 + i * 80, 456, 68 };
+                        bool sel = (i == onlineActionSel);
+                        SDL_Rect sh{ optR.x + 3, optR.y + 3, optR.w, optR.h };
+                        SDL_SetRenderDrawColor(botRen, th.shadow.r, th.shadow.g, th.shadow.b, 255);
+                        SDL_RenderFillRect(botRen, &sh);
+                        SDL_Color bg = sel ? th.cardSelBg : th.cardBg;
+                        SDL_SetRenderDrawColor(botRen, bg.r, bg.g, bg.b, 255);
+                        SDL_RenderFillRect(botRen, &optR);
+                        SDL_Rect stripe{ optR.x, optR.y, 8, optR.h };
+                        SDL_SetRenderDrawColor(botRen, actCols[i].r, actCols[i].g, actCols[i].b, 255);
+                        SDL_RenderFillRect(botRen, &stripe);
+                        drawThickBorder(botRen, optR, sel ? orange : th.border, sel ? 3 : 2);
+
+                        SDL_Color tCol = (i == 2 && !th.dark) ? SDL_Color{150, 88, 0, 255} : actCols[i];
+                        drawText(botRen, fontBig, actTitles[i], optR.x + 20, optR.y + 9, tCol);
+                        drawText(botRen, fontSmall, actDescs[i], optR.x + 20, optR.y + 39, sel ? th.ink : th.muted);
+                    }
+                    drawFlipButton(botRen, fontSmall, th, { 240, 376, 160, 36 }, "Cancel (B)", false);
+                }
             } else if (inExportMenu) {
-                drawFlipButton(botRen, fontMed, btnGalBack, "Back", false);
-                drawText(botRen, fontBig, "Export Format", 124, 17, ink);
+                drawFlipButton(botRen, fontMed, th, btnGalBack, "Back", false);
+                drawText(botRen, fontBig, "Export Format", 124, 17, th.ink);
 
                 const char* expTitles[4] = {
                     "PNG Image  (512x384)",
@@ -2521,36 +3233,37 @@ int main(int, char**) {
                 SDL_Color expCols[4] = {
                     green,
                     orange,
-                    hatenaBlue,
-                    SDL_Color{ 148, 72, 220, 255 }
+                    galleryBlue,
+                    SDL_Color{ 168, 96, 240, 255 }
                 };
 
                 for (int i = 0; i < 4; ++i) {
                     SDL_Rect optR{ 24, 66 + i * 88, 592, 76 };
                     bool isSel = (i == exportSel);
                     SDL_Rect sh{ optR.x + 3, optR.y + 3, optR.w, optR.h };
-                    SDL_SetRenderDrawColor(botRen, 192, 182, 162, 255);
+                    SDL_SetRenderDrawColor(botRen, th.shadow.r, th.shadow.g, th.shadow.b, 255);
                     SDL_RenderFillRect(botRen, &sh);
-                    SDL_SetRenderDrawColor(botRen, isSel ? warmTint.r : creamCard.r, isSel ? warmTint.g : creamCard.g, isSel ? warmTint.b : creamCard.b, 255);
+                    SDL_Color oBg = isSel ? th.cardSelBg : th.cardBg;
+                    SDL_SetRenderDrawColor(botRen, oBg.r, oBg.g, oBg.b, 255);
                     SDL_RenderFillRect(botRen, &optR);
                     SDL_Rect stripe{ optR.x, optR.y, 8, optR.h };
                     SDL_SetRenderDrawColor(botRen, expCols[i].r, expCols[i].g, expCols[i].b, 255);
                     SDL_RenderFillRect(botRen, &stripe);
-                    drawThickBorder(botRen, optR, isSel ? orange : ink, 2);
+                    drawThickBorder(botRen, optR, isSel ? orange : th.border, 2);
 
                     drawText(botRen, fontBig, expTitles[i], optR.x + 22, optR.y + 12, expCols[i]);
-                    drawText(botRen, fontSmall, expDescs[i], optR.x + 22, optR.y + 44, isSel ? ink : muted);
+                    drawText(botRen, fontSmall, expDescs[i], optR.x + 22, optR.y + 44, isSel ? th.ink : th.muted);
                 }
-                drawText(botRen, fontSmall, "Saved to /data/screenshots/   |   Tap or A: Export   |   B: Back", 24, 444, muted);
+                drawText(botRen, fontSmall, "Saved to /data/screenshots/   |   Tap or A: Export   |   B: Back", 24, 444, th.muted);
             } else if (inGallery) {
-                drawFlipButton(botRen, fontMed, btnGalBack, "Back", false);
-                drawFlipButton(botRen, fontMed, btnGalOpen, "Open", !galleryItems.empty(), !galleryItems.empty(), green);
-                drawFlipButton(botRen, fontMed, btnGalDel, "Delete", false, !galleryItems.empty());
-                drawFlipButton(botRen, fontMed, btnGalUp, "Up", false, !galleryItems.empty());
-                drawFlipButton(botRen, fontMed, btnGalDn, "Down", false, !galleryItems.empty());
+                drawFlipButton(botRen, fontMed, th, btnGalBack, "Back", false);
+                drawFlipButton(botRen, fontMed, th, btnGalOpen, "Open", !galleryItems.empty(), !galleryItems.empty(), green);
+                drawFlipButton(botRen, fontMed, th, btnGalDel, "Delete", false, !galleryItems.empty());
+                drawFlipButton(botRen, fontMed, th, btnGalUp, "Up", false, !galleryItems.empty());
+                drawFlipButton(botRen, fontMed, th, btnGalDn, "Down", false, !galleryItems.empty());
 
                 if (galleryItems.empty()) {
-                    drawText(botRen, fontBig, "No saved projects yet.", 180, 210, muted);
+                    drawText(botRen, fontBig, "No saved projects yet.", 180, 210, th.muted);
                 } else {
                     for (int r = 0; r < 6; ++r) {
                         int idx = galleryScroll + r;
@@ -2559,82 +3272,86 @@ int main(int, char**) {
                         bool isSel = (idx == gallerySel);
                         SDL_Rect rowR{ 16, 64 + r * 62, 608, 56 };
                         SDL_Rect sh{ rowR.x + 2, rowR.y + 2, rowR.w, rowR.h };
-                        SDL_SetRenderDrawColor(botRen, 192, 182, 162, 255);
+                        SDL_SetRenderDrawColor(botRen, th.shadow.r, th.shadow.g, th.shadow.b, 255);
                         SDL_RenderFillRect(botRen, &sh);
-                        SDL_SetRenderDrawColor(botRen, isSel ? warmTint.r : creamCard.r, isSel ? warmTint.g : creamCard.g, isSel ? warmTint.b : creamCard.b, 255);
+                        SDL_Color gBg = isSel ? th.cardSelBg : th.cardBg;
+                        SDL_SetRenderDrawColor(botRen, gBg.r, gBg.g, gBg.b, 255);
                         SDL_RenderFillRect(botRen, &rowR);
-                        drawThickBorder(botRen, rowR, isSel ? orange : ink, 2);
+                        drawThickBorder(botRen, rowR, isSel ? orange : th.border, 2);
 
                         std::ostringstream l1, l2;
                         l1 << gi.filename;
                         l2 << (gi.modeAnim ? "Anim" : "Paint") << "  |  "
                            << gi.frameCount << (gi.frameCount == 1 ? " frame" : " frames");
-                        drawText(botRen, fontMed, l1.str(), rowR.x + 14, rowR.y + 8, ink);
-                        drawText(botRen, fontSmall, l2.str(), rowR.x + 14, rowR.y + 32, isSel ? orange : muted);
+                        drawText(botRen, fontMed, l1.str(), rowR.x + 14, rowR.y + 8, th.ink);
+                        drawText(botRen, fontSmall, l2.str(), rowR.x + 14, rowR.y + 32, isSel ? orange : th.muted);
                     }
                 }
-                drawText(botRen, fontSmall, "Tap item to preview on top screen, tap again or Open to load", 20, 448, muted);
+                drawText(botRen, fontSmall, "Tap item to preview on top screen, tap again or Open to load", 20, 448, th.muted);
             } else {
                 // Top bar
-                drawFlipButton(botRen, fontSmall, btnModePaint, "Paint", !proj.modeAnim);
-                drawFlipButton(botRen, fontSmall, btnModeAnim, "Anim", proj.modeAnim);
-                drawFlipButton(botRen, fontSmall, btnPaper, proj.paperDark ? "Blk" : "Wht", false);
-                drawFlipButton(botRen, fontSmall, btnOnionOrGrid,
+                drawFlipButton(botRen, fontSmall, th, btnModePaint, "Paint", !proj.modeAnim);
+                drawFlipButton(botRen, fontSmall, th, btnModeAnim, "Anim", proj.modeAnim);
+                drawFlipButton(botRen, fontSmall, th, btnPaper, proj.paperDark ? "Blk" : "Wht", false);
+                drawFlipButton(botRen, fontSmall, th, btnOnionOrGrid,
                                proj.modeAnim ? "Onion" : "Grid",
                                proj.modeAnim ? onionSkin : showGrid, true, green);
-                drawFlipButton(botRen, fontSmall, btnClear, "Clr", false);
-                drawFlipButton(botRen, fontSmall, btnNew, "New", false);
-                drawFlipButton(botRen, fontSmall, btnLoad, "Load", false);
-                drawFlipButton(botRen, fontSmall, btnSave, "Save", false);
-                drawFlipButton(botRen, fontSmall, btnExp, "Exp", inExportMenu);
-                drawFlipButton(botRen, fontSmall, btnOnline, "Online", true, true, hatenaBlue);
+                drawFlipButton(botRen, fontSmall, th, btnClear, "Clr", false);
+                drawFlipButton(botRen, fontSmall, th, btnNew, "New", false);
+                drawFlipButton(botRen, fontSmall, th, btnLoad, "Load", false);
+                drawFlipButton(botRen, fontSmall, th, btnSave, "Save", false);
+                drawFlipButton(botRen, fontSmall, th, btnExp, "Exp", inExportMenu);
+                drawFlipButton(botRen, fontSmall, th, btnOnline, "Online", true, true, galleryBlue);
+                drawThemeButton(botRen, th, btnTheme);
 
-                // Left rail: Tools & Undo/Redo with crisp DSi pixel icons
+                // Left rail: Tools & Undo/Redo with crisp pixel icons
                 for (int i = 0; i < 5; ++i) {
-                    drawToolButton(botRen, fontTiny, btnTools[i], TOOL_LABELS[i], i, (int)tool == i);
+                    drawToolButton(botRen, fontTiny, th, btnTools[i], TOOL_LABELS[i], i, (int)tool == i);
                 }
-                drawToolButton(botRen, fontTiny, btnUndo, "Undo", 5, false, !undoStack.empty());
-                drawToolButton(botRen, fontTiny, btnRedo, "Redo", 6, false, !redoStack.empty());
+                drawToolButton(botRen, fontTiny, th, btnUndo, "Undo", 5, false, !undoStack.empty());
+                drawToolButton(botRen, fontTiny, th, btnRedo, "Redo", 6, false, !redoStack.empty());
 
-                // Right rail: 4 Flipnote ink swatches with chunky black border & orange selection ring
+                // Right rail: 4 recently-used color swatches + dropdown color picker button
                 for (int i = 0; i < 4; ++i) {
                     SDL_Rect r = btnCols[i];
                     SDL_Rect sh{ r.x + 2, r.y + 2, r.w, r.h };
-                    SDL_SetRenderDrawColor(botRen, 188, 178, 158, 255);
+                    SDL_SetRenderDrawColor(botRen, th.shadow.r, th.shadow.g, th.shadow.b, 255);
                     SDL_RenderFillRect(botRen, &sh);
-                    SDL_Color cc = argbToColor(paletteARGB((uint8_t)(i + 1), proj.paperDark));
+                    SDL_Color cc = argbToColor(swatchDisplayARGB(galleryCfg.recentColors[i], proj.paperDark));
                     SDL_SetRenderDrawColor(botRen, cc.r, cc.g, cc.b, 255);
                     SDL_RenderFillRect(botRen, &r);
-                    bool sel = (curInk == (uint8_t)(i + 1)) && (tool != TOOL_ERASER);
+                    bool sel = swatchesEqual(galleryCfg.recentColors[i], activeSwatch) && (tool != TOOL_ERASER);
                     if (sel) {
                         drawThickBorder(botRen, r, orange, 3);
                         SDL_Rect inner{ r.x + 3, r.y + 3, r.w - 6, r.h - 6 };
                         SDL_SetRenderDrawColor(botRen, 255, 253, 247, 255);
                         SDL_RenderDrawRect(botRen, &inner);
                     } else {
-                        drawThickBorder(botRen, r, ink, 2);
+                        drawThickBorder(botRen, r, th.border, 2);
                     }
                 }
+                drawPaletteMenuButton(botRen, th, btnColorMenu, inColorMenu);
 
-                // Right rail: 4 Brush sizes with dark/white dot indicators
+                // Right rail: 4 Brush sizes with high-contrast dot indicators
                 const int dotSizes[4] = { 3, 6, 11, 15 };
                 for (int i = 0; i < 4; ++i) {
                     SDL_Rect r = btnSizes[i];
                     bool sel = (sizeIdx == i);
-                    drawFlipButton(botRen, fontTiny, r, "", sel);
+                    drawFlipButton(botRen, fontTiny, th, r, "", sel);
                     int ds = dotSizes[i];
                     SDL_Rect dot{ r.x + (r.w - ds) / 2, r.y + (r.h - ds) / 2, ds, ds };
-                    SDL_SetRenderDrawColor(botRen, sel ? 255 : 30, sel ? 255 : 27, sel ? 255 : 24, 255);
+                    SDL_Color dc = sel ? white : th.ink;
+                    SDL_SetRenderDrawColor(botRen, dc.r, dc.g, dc.b, 255);
                     SDL_RenderFillRect(botRen, &dot);
                 }
 
                 // Right rail: 4 Dithering patterns with live pattern preview
-                SDL_Color inkC = argbToColor(paletteARGB(curInk, proj.paperDark));
+                SDL_Color inkC = argbToColor(projectColorARGB(proj, curInk));
                 SDL_Color bgC = argbToColor(paletteARGB(0, proj.paperDark));
                 for (int i = 0; i < 4; ++i) {
                     SDL_Rect r = btnPats[i];
                     SDL_Rect sh{ r.x + 2, r.y + 2, r.w, r.h };
-                    SDL_SetRenderDrawColor(botRen, 188, 178, 158, 255);
+                    SDL_SetRenderDrawColor(botRen, th.shadow.r, th.shadow.g, th.shadow.b, 255);
                     SDL_RenderFillRect(botRen, &sh);
                     SDL_SetRenderDrawColor(botRen, bgC.r, bgC.g, bgC.b, 255);
                     SDL_RenderFillRect(botRen, &r);
@@ -2648,39 +3365,139 @@ int main(int, char**) {
                         }
                     }
                     bool sel = ((int)curPat == i);
-                    drawThickBorder(botRen, r, sel ? orange : ink, sel ? 3 : 2);
+                    drawThickBorder(botRen, r, sel ? orange : th.border, sel ? 3 : 2);
                 }
-                drawText(botRen, fontTiny, "Pattern", 584, 405, ink);
+                drawText(botRen, fontTiny, "Pattern", 584, 405, th.ink);
 
                 // Canvas border (chunky 3px Flipnote notebook frame) + 512x384 interactive canvas
                 SDL_Rect cBrd{ canvasRect.x - 3, canvasRect.y - 3, canvasRect.w + 6, canvasRect.h + 6 };
-                SDL_SetRenderDrawColor(botRen, playing ? green.r : ink.r, playing ? green.g : ink.g, playing ? green.b : ink.b, 255);
+                SDL_SetRenderDrawColor(botRen, playing ? green.r : th.border.r, playing ? green.g : th.border.g, playing ? green.b : th.border.b, 255);
                 SDL_RenderFillRect(botRen, &cBrd);
                 SDL_RenderCopy(botRen, botTex, nullptr, &canvasRect);
 
+                // Flyout / Dropdown Color Picker Panel right next to the 4-color bar
+                if (inColorMenu) {
+                    if (wheelTex && (wheelTexDirty || lastWheelDark != th.dark)) {
+                        wheelTexDirty = false;
+                        lastWheelDark = th.dark;
+                        renderColorWheelPixels(wheelPixels, WHEEL_SIZE, WHEEL_RAD, wheelV, th.cardBg);
+                        SDL_UpdateTexture(wheelTex, nullptr, wheelPixels.data(), WHEEL_SIZE * (int)sizeof(uint32_t));
+                    }
+
+                    SDL_Rect mSh{ colorMenuRect.x + 4, colorMenuRect.y + 4, colorMenuRect.w, colorMenuRect.h };
+                    SDL_SetRenderDrawColor(botRen, th.shadow.r, th.shadow.g, th.shadow.b, 255);
+                    SDL_RenderFillRect(botRen, &mSh);
+                    SDL_SetRenderDrawColor(botRen, th.cardBg.r, th.cardBg.g, th.cardBg.b, 255);
+                    SDL_RenderFillRect(botRen, &colorMenuRect);
+                    drawThickBorder(botRen, colorMenuRect, orange, 3);
+
+                    uint32_t pickedARGB = hsvToARGB(wheelH, wheelS, wheelV);
+                    drawText(botRen, fontMed, "Color Picker   #" + argbToHex(pickedARGB), colorMenuRect.x + 12, colorMenuRect.y + 9, th.ink);
+                    drawFlipButton(botRen, fontSmall, th, btnColorClose, "X", false);
+
+                    // HSV Color Wheel + selection crosshair
+                    if (wheelTex) SDL_RenderCopy(botRen, wheelTex, nullptr, &wheelRect);
+                    {
+                        double ang = (double)wheelH * (3.14159265358979323846 / 180.0);
+                        int wx = (int)std::round(wheelRect.x + wheelRect.w * 0.5 + std::cos(ang) * (double)wheelS * WHEEL_RAD);
+                        int wy = (int)std::round(wheelRect.y + wheelRect.h * 0.5 + std::sin(ang) * (double)wheelS * WHEEL_RAD);
+                        SDL_Rect curOut{ wx - 6, wy - 6, 13, 13 };
+                        SDL_Rect curIn{ wx - 4, wy - 4, 9, 9 };
+                        drawThickBorder(botRen, curOut, darkEdge, 2);
+                        drawThickBorder(botRen, curIn, white, 2);
+                    }
+
+                    // Brightness (Value) vertical gradient slider
+                    for (int sy = 0; sy < valSliderRect.h; ++sy) {
+                        float tv = 1.0f - (float)sy / (float)std::max(1, valSliderRect.h - 1);
+                        SDL_Color sc = argbToColor(hsvToARGB(wheelH, wheelS, tv));
+                        SDL_SetRenderDrawColor(botRen, sc.r, sc.g, sc.b, 255);
+                        SDL_RenderDrawLine(botRen, valSliderRect.x, valSliderRect.y + sy,
+                                           valSliderRect.x + valSliderRect.w - 1, valSliderRect.y + sy);
+                    }
+                    drawThickBorder(botRen, valSliderRect, th.border, 2);
+                    {
+                        int ky = valSliderRect.y + (int)std::round((1.0f - wheelV) * (valSliderRect.h - 1));
+                        SDL_Rect knob{ valSliderRect.x - 3, ky - 4, valSliderRect.w + 6, 9 };
+                        SDL_SetRenderDrawColor(botRen, white.r, white.g, white.b, 255);
+                        SDL_RenderFillRect(botRen, &knob);
+                        drawThickBorder(botRen, knob, darkEdge, 2);
+                    }
+
+                    // Preview box + Use / Save Slot / Clear Slot buttons
+                    SDL_Color pv = argbToColor(pickedARGB);
+                    SDL_SetRenderDrawColor(botRen, pv.r, pv.g, pv.b, 255);
+                    SDL_RenderFillRect(botRen, &colorPreviewRect);
+                    drawThickBorder(botRen, colorPreviewRect, th.border, 2);
+
+                    drawFlipButton(botRen, fontMed, th, btnColorUse, "Use Color", true, true, green);
+                    drawFlipButton(botRen, fontSmall, th, btnColorSaveSlot,
+                                   "Save -> #" + std::to_string(selectedCustomSlot + 1), true, true, orange);
+                    drawFlipButton(botRen, fontTiny, th, btnColorClearSlot,
+                                   "Clear #" + std::to_string(selectedCustomSlot + 1),
+                                   false, galleryCfg.customSlots[selectedCustomSlot] != 0);
+
+                    // 4 Classic Default quick-pick colors
+                    drawText(botRen, fontSmall, "Default:", colorMenuRect.x + 12, 264, th.muted);
+                    for (int i = 0; i < 4; ++i) {
+                        SDL_Rect r = btnDefaultCols[i];
+                        SDL_Color dc = argbToColor(paletteARGB((uint8_t)(i + 1), proj.paperDark));
+                        SDL_SetRenderDrawColor(botRen, dc.r, dc.g, dc.b, 255);
+                        SDL_RenderFillRect(botRen, &r);
+                        bool isAct = (activeSwatch.defaultIdx == (uint8_t)(i + 1));
+                        drawThickBorder(botRen, r, isAct ? orange : th.border, isAct ? 3 : 2);
+                    }
+
+                    // 8 User-overwritable Custom Slots
+                    drawText(botRen, fontTiny, "My 8 Slots (tap empty to save, tap filled to use / select):", colorMenuRect.x + 12, 302, th.muted);
+                    for (int i = 0; i < 8; ++i) {
+                        SDL_Rect r = btnCustomSlots[i];
+                        bool isSelSlot = (i == selectedCustomSlot);
+                        uint32_t slotCol = galleryCfg.customSlots[i];
+                        if (slotCol == 0) {
+                            SDL_SetRenderDrawColor(botRen, th.deskBg.r, th.deskBg.g, th.deskBg.b, 255);
+                            SDL_RenderFillRect(botRen, &r);
+                            drawThickBorder(botRen, r, isSelSlot ? orange : th.btnDisBrd, isSelSlot ? 3 : 2);
+                            drawTextCentered(botRen, fontMed, "+", r, isSelSlot ? orange : th.muted);
+                        } else {
+                            SDL_Color sc = argbToColor(slotCol);
+                            SDL_SetRenderDrawColor(botRen, sc.r, sc.g, sc.b, 255);
+                            SDL_RenderFillRect(botRen, &r);
+                            drawThickBorder(botRen, r, isSelSlot ? orange : th.border, isSelSlot ? 3 : 2);
+                            if (isSelSlot) {
+                                SDL_Rect inR{ r.x + 3, r.y + 3, r.w - 6, r.h - 6 };
+                                SDL_SetRenderDrawColor(botRen, white.r, white.g, white.b, 255);
+                                SDL_RenderDrawRect(botRen, &inR);
+                            }
+                        }
+                        drawText(botRen, fontTiny, std::to_string(i + 1), r.x + 4, r.y + 2,
+                                 slotCol == 0 ? th.muted : (((((slotCol >> 16) & 0xFF) * 299 + ((slotCol >> 8) & 0xFF) * 587 + (slotCol & 0xFF) * 114) / 1000 > 140) ? darkEdge : white));
+                    }
+                }
+
                 // Bottom bar
                 if (proj.modeAnim) {
-                    drawFlipButton(botRen, fontSmall, btnPlay, playing ? "Stop" : "Play", playing, true, green);
-                    drawFlipButton(botRen, fontMed, btnFpsDec, "-", false, proj.fpsIdx > 0);
-                    drawFlipButton(botRen, fontSmall, btnFps, std::to_string(FPS_OPTIONS[proj.fpsIdx]) + "fps", false);
-                    drawFlipButton(botRen, fontMed, btnFpsInc, "+", false, proj.fpsIdx < NUM_FPS - 1);
-                    drawFlipButton(botRen, fontMed, btnPrev, "<", false);
+                    drawFlipButton(botRen, fontSmall, th, btnPlay, playing ? "Stop" : "Play", playing, true, green);
+                    drawFlipButton(botRen, fontMed, th, btnFpsDec, "-", false, proj.fpsIdx > 0);
+                    drawFlipButton(botRen, fontSmall, th, btnFps, std::to_string(FPS_OPTIONS[proj.fpsIdx]) + "fps", false);
+                    drawFlipButton(botRen, fontMed, th, btnFpsInc, "+", false, proj.fpsIdx < NUM_FPS - 1);
+                    drawFlipButton(botRen, fontMed, th, btnPrev, "<", false);
                     std::ostringstream sFr;
                     sFr << (curFrame + 1) << "/" << proj.frames.size();
-                    drawFlipButton(botRen, fontSmall, rectFramePill, sFr.str(), false);
-                    drawFlipButton(botRen, fontMed, btnNext, ">", false);
-                    drawFlipButton(botRen, fontSmall, btnAddFr, "+ Frame", false);
-                    drawFlipButton(botRen, fontSmall, btnDupFr, "Dup", false);
-                    drawFlipButton(botRen, fontSmall, btnDelFr, "Del", false);
+                    drawFlipButton(botRen, fontSmall, th, rectFramePill, sFr.str(), false);
+                    drawFlipButton(botRen, fontMed, th, btnNext, ">", false);
+                    drawFlipButton(botRen, fontSmall, th, btnAddFr, "+ Frame", false);
+                    drawFlipButton(botRen, fontSmall, th, btnDupFr, "Dup", false);
+                    drawFlipButton(botRen, fontSmall, th, btnDelFr, "Del", false);
                 } else {
-                    drawFlipButton(botRen, fontSmall, btnFlipH, "Flip H", false);
-                    drawFlipButton(botRen, fontSmall, btnFlipV, "Flip V", false);
+                    drawFlipButton(botRen, fontSmall, th, btnFlipH, "Flip H", false);
+                    drawFlipButton(botRen, fontSmall, th, btnFlipV, "Flip V", false);
                     const char* patNames[4] = { "Solid", "50%", "25%", "Stripe" };
                     std::ostringstream st;
                     st << TOOL_LABELS[(int)tool] << " " << (BRUSH_RADII[sizeIdx] * 2 + 1) << "px  |  "
                        << patNames[(int)curPat];
-                    drawText(botRen, fontMed, st.str(), 184, 448, ink);
-                    drawFlipButton(botRen, fontSmall, btnToAnim, "Animate ->", true, true, orange);
+                    drawText(botRen, fontMed, st.str(), 184, 448, th.ink);
+                    drawFlipButton(botRen, fontSmall, th, btnToAnim, "Animate ->", true, true, orange);
                 }
             }
 
@@ -2693,6 +3510,7 @@ int main(int, char**) {
     // Auto-save current work on clean exit so nothing is ever lost
     saveProjectFile(AUTOSAVE_PATH, proj);
 
+    if (wheelTex) SDL_DestroyTexture(wheelTex);
     if (botTex) SDL_DestroyTexture(botTex);
     if (topTex) SDL_DestroyTexture(topTex);
     if (fontBig) TTF_CloseFont(fontBig);

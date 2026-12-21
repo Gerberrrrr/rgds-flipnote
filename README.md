@@ -4,28 +4,29 @@
 
 # RGDS Flipnote
 
-A lightweight, native C++/SDL2 **Flipnote Studio–style paint & frame-by-frame animation app** built for the **Anbernic RG DS Plus** running **BananaOS** (dual 640×480 screens, bottom touch canvas + top live theatre preview).
+A lightweight, native C++/SDL2 **flipbook paint & frame-by-frame animation app** built for the **Anbernic RG DS Plus** running **BananaOS** (dual 640×480 screens, bottom touch canvas + top live theatre preview).
 
 ---
 
 ## Features
 
-- **Dual-Screen Ergonomics (DSi-style):**
+- **Dual-Screen Ergonomics:**
   - **Bottom touch screen:** crisp `256×192` pixel canvas scaled 2× (`512×384`) surrounded by thumb/stylus-friendly tool rails.
   - **Top screen:** clean live preview & animation playback theatre (no onion-skin clutter), timeline progress bar, and gallery preview when loading projects.
 - **Two Seamless Modes:**
   - **Paint Mode:** single-frame drawing with optional `16 px` grid, horizontal/vertical flip (`Flip H` / `Flip V`), and one-tap **Animate →** button to turn your drawing into Frame 1 of an animation.
-  - **Anim Mode (Flipnote Studio):** up to **99 frames**, **Onion Skin** (faint ghost of the previous frame), `+ Frame` / `Dup` / `Del`, `< / >` stepping, live `Play / Stop`, and **`1 / 2 / 4 / 6 / 8 / 12 / 15 FPS`** with direct `- / fps / +` controls.
-- **Classic Flipnote Palette & Dithering:**
+  - **Anim Mode:** up to **99 frames**, **Onion Skin** (faint ghost of the previous frame), `+ Frame` / `Dup` / `Del`, `< / >` stepping, live `Play / Stop`, and **`1 / 2 / 4 / 6 / 8 / 12 / 15 FPS`** with direct `- / fps / +` controls.
+- **Expandable Color Palette & Dithering:**
   - Toggleable **White** (warm notebook paper) or **Black** background (primary ink swaps automatically between black and white).
-  - **4 classic inks:** Black/White, Red, Blue, Green.
+  - **4 always-visible Recently Used colors** on the right rail (starting with the 4 classic Flipnote inks: Black/White, Red, Blue, Green) + an **expandable Color Picker menu** right beside them featuring a live **HSV Color Wheel**, **Brightness slider**, 4 default quick-picks, and **8 user-customizable slots** (saved in `gallery.conf`, full custom colors embedded in `.flp` v2, PNG, and GIF exports).
   - **4 brush sizes** (`1 / 3 / 7 / 13 px`) and **4 live dithering patterns:** Solid, 50% Checkerboard, 25% Dots, and Diagonal Stripes — all working with **Pen, Line, Rect, and Flood Fill**!
   - **24-step Undo / Redo** stack.
-- **Online Sharing ("Hatena" Mode — Self-Hosted on Proxmox / Docker):**
-  - Tap **`Online`** right in the top bar to browse community Flipnotes (**New**, **Top ★**, **Mine**) with **live top-screen animation playback**!
-  - One-tap **Upload**, **★ Star** (up to 10 stars per Flipnote), **Open / Remix** (downloads directly into your `projects/`), **Report**, and built-in **Touch On-Screen Keyboard** to enter titles, nickname, and server URL (`hatena.conf`).
+- **RGDS Flipnote Gallery (Online Sharing — `https://flipnote.apo.co.pl`):**
+  - Tap **`Online`** right in the top bar to connect automatically to `https://flipnote.apo.co.pl` and browse community Flipnotes (**New**, **Top ★**, **Mine**) with **live top-screen animation playback**!
+  - Press **`A`** (or double-tap) on any Flipnote to open the quick action menu: **Save `.flp`** (keeps your current canvas), **Remix** (clears canvas and loads the Flipnote straight into the editor), or **★ Star / Unstar** (max 1 star per Flipnote, toggleable).
+  - Includes one-tap **Upload**, **Report**, **Dark Mode** toggle (moon/sun icon), and built-in **Touch On-Screen Keyboard** to enter titles, nickname, and custom server URL (`gallery.conf`).
+  - Web gallery (`https://flipnote.apo.co.pl`) lets anyone watch animations live, download multi-frame animations as animated **GIF** (and single-frame drawings as **PNG**), or grab the raw `.flp`.
   - Uses stock BananaOS `/usr/bin/curl` (full HTTPS/TLS support, zero extra library dependencies).
-  - Includes a ready-to-deploy self-hosted server in [`server/`](server/README.md) (FastAPI + SQLite + Docker Compose + native Proxmox Debian/Ubuntu LXC installer + live HTML5 Canvas Web Gallery & `/admin` moderation panel).
 - **Save, Gallery & Multi-Format Export (`Exp`):**
   - Compact RLE-compressed `.flp` project format saved to `/data/store/apps/rgds-flipnote/projects/` with built-in **Load** gallery + top-screen preview.
   - Dedicated **`Exp`** menu exporting straight to `/data/screenshots/` in 4 formats (all dependency-free):

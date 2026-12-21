@@ -8,9 +8,9 @@ rgds-flipnote
 sysroot/
 font.ttf
 
-# Local user drawings, exports, and Hatena config/data
+# Local user drawings, exports, Gallery config, and private server files
 projects/
 exports/
-hatena.conf
-server/data/
-server/__pycache__/
+gallery.conf
+*.conf
+server/
