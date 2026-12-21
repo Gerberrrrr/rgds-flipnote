@@ -957,29 +957,120 @@ static void drawTextCentered(SDL_Renderer* ren, TTF_Font* font, const std::strin
     drawText(ren, font, text, r.x + (r.w - tw) / 2, r.y + (r.h - th) / 2, col);
 }
 
+// Warm Flipnote Studio memo-pad desk background with subtle dot grid
+static void drawDeskBackground(SDL_Renderer* ren) {
+    SDL_SetRenderDrawColor(ren, 239, 234, 221, 255); // #EFEADD
+    SDL_RenderClear(ren);
+    SDL_SetRenderDrawColor(ren, 210, 201, 181, 255); // #D2C9B5 dot grid
+    for (int y = 8; y < UI_H; y += 16) {
+        for (int x = 8; x < UI_W; x += 16) {
+            SDL_Rect dot{ x, y, 2, 2 };
+            SDL_RenderFillRect(ren, &dot);
+        }
+    }
+}
+
+static void drawThickBorder(SDL_Renderer* ren, SDL_Rect r, SDL_Color col, int thickness = 2) {
+    SDL_SetRenderDrawColor(ren, col.r, col.g, col.b, col.a);
+    for (int i = 0; i < thickness; ++i) {
+        SDL_Rect b{ r.x + i, r.y + i, r.w - i * 2, r.h - i * 2 };
+        SDL_RenderDrawRect(ren, &b);
+    }
+}
+
+// Authentic Nintendo DSi Flipnote Studio bevelled tactile button (cream white / bright orange + 2px ink outline + hard shadow)
 static void drawFlipButton(SDL_Renderer* ren, TTF_Font* font, SDL_Rect r, const std::string& label,
-                           bool active, bool enabled = true, SDL_Color activeBg = {242, 106, 33, 255}) {
+                           bool active, bool enabled = true, SDL_Color activeBg = {255, 107, 0, 255}) {
+    // Hard tactile drop shadow
+    if (enabled) {
+        SDL_Rect sh{ r.x + 2, r.y + 2, r.w, r.h };
+        SDL_SetRenderDrawColor(ren, 188, 178, 158, 255);
+        SDL_RenderFillRect(ren, &sh);
+    }
+
     if (!enabled) {
-        SDL_SetRenderDrawColor(ren, 34, 34, 42, 255);
+        SDL_SetRenderDrawColor(ren, 222, 215, 198, 255);
     } else if (active) {
         SDL_SetRenderDrawColor(ren, activeBg.r, activeBg.g, activeBg.b, 255);
     } else {
-        SDL_SetRenderDrawColor(ren, 48, 48, 60, 255);
+        SDL_SetRenderDrawColor(ren, 255, 253, 247, 255); // crisp notebook white
     }
     SDL_RenderFillRect(ren, &r);
 
-    if (!enabled) {
-        SDL_SetRenderDrawColor(ren, 55, 55, 65, 255);
-    } else if (active) {
-        SDL_SetRenderDrawColor(ren, 255, 232, 195, 255);
-    } else {
-        SDL_SetRenderDrawColor(ren, 92, 92, 112, 255);
+    // Subtle bottom bevel inside inactive buttons
+    if (enabled && !active) {
+        SDL_Rect bev{ r.x + 2, r.y + r.h - 4, r.w - 4, 2 };
+        SDL_SetRenderDrawColor(ren, 224, 216, 198, 255);
+        SDL_RenderFillRect(ren, &bev);
     }
-    SDL_RenderDrawRect(ren, &r);
 
-    SDL_Color txt = !enabled ? SDL_Color{100, 100, 115, 255}
-                             : (active ? SDL_Color{255, 255, 255, 255} : SDL_Color{230, 230, 240, 255});
+    SDL_Color brd = !enabled ? SDL_Color{170, 162, 144, 255} : SDL_Color{30, 27, 24, 255};
+    drawThickBorder(ren, r, brd, 2);
+
+    bool brightYellow = active && (activeBg.r > 220 && activeBg.g > 180 && activeBg.b < 120);
+    SDL_Color txt = !enabled ? SDL_Color{150, 142, 126, 255}
+                             : (active ? (brightYellow ? SDL_Color{30, 27, 24, 255} : SDL_Color{255, 255, 255, 255})
+                                       : SDL_Color{30, 27, 24, 255});
     drawTextCentered(ren, font, label, r, txt);
+}
+
+// Mini Flipnote Studio pixel icons inside the left-rail tool buttons (iconId: 0=Pen,1=Eras,2=Fill,3=Line,4=Rect,5=Undo,6=Redo)
+static void drawToolButton(SDL_Renderer* ren, TTF_Font* fontTiny, SDL_Rect r, const std::string& label,
+                           int iconId, bool active, bool enabled = true) {
+    drawFlipButton(ren, nullptr, r, "", active, enabled);
+    SDL_Color fg = !enabled ? SDL_Color{150, 142, 126, 255}
+                            : (active ? SDL_Color{255, 255, 255, 255} : SDL_Color{30, 27, 24, 255});
+    SDL_SetRenderDrawColor(ren, fg.r, fg.g, fg.b, 255);
+
+    int cx = r.x + r.w / 2;
+    int iy = r.y + 15;
+    if (iconId == 0) { // Pen nib
+        for (int k = -6; k <= 5; ++k) {
+            SDL_Rect s{ cx + k, iy - k - 1, 3, 3 };
+            SDL_RenderFillRect(ren, &s);
+        }
+        SDL_Rect tip{ cx - 8, iy + 6, 3, 3 };
+        SDL_RenderFillRect(ren, &tip);
+    } else if (iconId == 1) { // Eraser block
+        SDL_Rect b1{ cx - 9, iy - 5, 18, 11 };
+        SDL_RenderDrawRect(ren, &b1);
+        SDL_Rect b2{ cx - 8, iy - 4, 8, 9 };
+        SDL_RenderFillRect(ren, &b2);
+    } else if (iconId == 2) { // Paint bucket
+        SDL_Rect bkt{ cx - 6, iy - 5, 11, 10 };
+        SDL_RenderDrawRect(ren, &bkt);
+        SDL_Rect bktIn{ cx - 5, iy - 1, 9, 5 };
+        SDL_RenderFillRect(ren, &bktIn);
+        SDL_Rect drop{ cx + 7, iy + 1, 3, 6 };
+        SDL_RenderFillRect(ren, &drop);
+    } else if (iconId == 3) { // Line
+        SDL_RenderDrawLine(ren, cx - 8, iy + 6, cx + 8, iy - 6);
+        SDL_RenderDrawLine(ren, cx - 8, iy + 5, cx + 8, iy - 7);
+        SDL_Rect e1{ cx - 9, iy + 4, 3, 3 };
+        SDL_Rect e2{ cx + 6, iy - 8, 3, 3 };
+        SDL_RenderFillRect(ren, &e1);
+        SDL_RenderFillRect(ren, &e2);
+    } else if (iconId == 4) { // Rectangle
+        SDL_Rect sq{ cx - 8, iy - 6, 16, 12 };
+        drawThickBorder(ren, sq, fg, 2);
+    } else if (iconId == 5) { // Undo arrow (left)
+        SDL_RenderDrawLine(ren, cx - 7, iy, cx + 7, iy);
+        SDL_RenderDrawLine(ren, cx - 7, iy + 1, cx + 7, iy + 1);
+        SDL_RenderDrawLine(ren, cx + 7, iy, cx + 7, iy + 6);
+        SDL_RenderDrawLine(ren, cx + 6, iy, cx + 6, iy + 6);
+        SDL_RenderDrawLine(ren, cx - 7, iy, cx - 2, iy - 5);
+        SDL_RenderDrawLine(ren, cx - 7, iy + 1, cx - 2, iy + 6);
+    } else if (iconId == 6) { // Redo arrow (right)
+        SDL_RenderDrawLine(ren, cx - 7, iy, cx + 7, iy);
+        SDL_RenderDrawLine(ren, cx - 7, iy + 1, cx + 7, iy + 1);
+        SDL_RenderDrawLine(ren, cx - 7, iy, cx - 7, iy + 6);
+        SDL_RenderDrawLine(ren, cx - 6, iy, cx - 6, iy + 6);
+        SDL_RenderDrawLine(ren, cx + 7, iy, cx + 2, iy - 5);
+        SDL_RenderDrawLine(ren, cx + 7, iy + 1, cx + 2, iy + 6);
+    }
+
+    SDL_Rect lblR{ r.x + 2, r.y + r.h - 19, r.w - 4, 15 };
+    drawTextCentered(ren, fontTiny, label, lblR, fg);
 }
 
 // Polandball mascot badge (24x24: red top, white bottom, bold black outline, white eyes)
@@ -2178,25 +2269,35 @@ int main(int, char**) {
             }
         }
 
-        SDL_Color white{245, 245, 250, 255};
-        SDL_Color gray{165, 165, 182, 255};
-        SDL_Color orange{242, 106, 33, 255};
-        SDL_Color green{92, 214, 128, 255};
-        SDL_Color amber{245, 192, 85, 255};
+        SDL_Color white{255, 253, 247, 255};
+        SDL_Color ink{30, 27, 24, 255};
+        SDL_Color muted{108, 101, 90, 255};
+        SDL_Color orange{255, 107, 0, 255};
+        SDL_Color green{24, 168, 73, 255};
+        SDL_Color gold{255, 188, 16, 255};
+        SDL_Color hatenaBlue{30, 107, 240, 255};
+        SDL_Color creamCard{255, 253, 247, 255};
+        SDL_Color warmTint{255, 242, 214, 255};
 
-        // --- TOP SCREEN: Clean Flipnote Studio Theatre / Preview ---
-        SDL_SetRenderDrawColor(topRen, 26, 24, 32, 255);
-        SDL_RenderClear(topRen);
+        // --- TOP SCREEN: Classic Nintendo DSi Flipnote Studio Theatre ---
+        drawDeskBackground(topRen);
 
-        // Header bar
-        SDL_Rect topHdr{ 0, 0, UI_W, 40 };
-        SDL_SetRenderDrawColor(topRen, 38, 35, 46, 255);
-        SDL_RenderFillRect(topRen, &topHdr);
+        // Signature Flipnote Orange top banner with notebook binding rings & thick black edge
+        SDL_Rect topHdr{ 0, 0, UI_W, 42 };
         SDL_SetRenderDrawColor(topRen, orange.r, orange.g, orange.b, 255);
-        SDL_RenderDrawLine(topRen, 0, 39, UI_W, 39);
+        SDL_RenderFillRect(topRen, &topHdr);
+        SDL_SetRenderDrawColor(topRen, 255, 248, 232, 255);
+        for (int rx = 10; rx < UI_W; rx += 24) {
+            SDL_Rect ring{ rx, 2, 8, 4 };
+            SDL_RenderFillRect(topRen, &ring);
+        }
+        SDL_Rect hdrEdge{ 0, 39, UI_W, 3 };
+        SDL_SetRenderDrawColor(topRen, ink.r, ink.g, ink.b, 255);
+        SDL_RenderFillRect(topRen, &hdrEdge);
 
-        drawPolandballIcon(topRen, 12, 8);
-        drawText(topRen, fontBig, "RGDS Flipnote", 46, 8, white);
+        drawPolandballIcon(topRen, 12, 10);
+        drawText(topRen, fontBig, "RGDS Flipnote", 46, 11, ink);
+        drawText(topRen, fontBig, "RGDS Flipnote", 44, 9, white);
 
         std::ostringstream sMode;
         if (inHatena) {
@@ -2217,63 +2318,76 @@ int main(int, char**) {
         } else {
             sMode << "PAINT | 256x192";
         }
-        drawText(topRen, fontSmall, sMode.str(), 234, 13, playing ? green : amber);
+        // Crisp white DSi mode pill in top header
+        int mw = 0, mh = 0;
+        if (fontSmall) TTF_SizeUTF8(fontSmall, sMode.str().c_str(), &mw, &mh);
+        SDL_Rect modePill{ 226, 9, std::min(220, mw + 18), 24 };
+        SDL_SetRenderDrawColor(topRen, playing ? green.r : white.r, playing ? green.g : white.g, playing ? green.b : white.b, 255);
+        SDL_RenderFillRect(topRen, &modePill);
+        drawThickBorder(topRen, modePill, ink, 2);
+        drawTextCentered(topRen, fontSmall, sMode.str(), modePill, playing ? white : ink);
+
         {
             int fw = 0, fh = 0;
             if (fontTiny) TTF_SizeUTF8(fontTiny, activeProjectName.c_str(), &fw, &fh);
-            drawText(topRen, fontTiny, activeProjectName, std::max(440, UI_W - 12 - fw), 14, gray);
+            drawText(topRen, fontTiny, activeProjectName, std::max(452, UI_W - 10 - fw), 14, white);
         }
 
-        // Clean 512x384 preview frame (with Flipnote notebook border)
+        // Clean 512x384 Flipnote notebook page with hard DSi drop shadow + 3px ink border
+        SDL_Rect topShadow{ 66, 51, 516, 388 };
+        SDL_SetRenderDrawColor(topRen, 192, 182, 162, 255);
+        SDL_RenderFillRect(topRen, &topShadow);
         SDL_Rect topBorder{ 61, 45, 518, 390 };
-        SDL_SetRenderDrawColor(topRen, orange.r, orange.g, orange.b, 255);
+        SDL_SetRenderDrawColor(topRen, ink.r, ink.g, ink.b, 255);
         SDL_RenderFillRect(topRen, &topBorder);
         SDL_Rect topArt{ 64, 48, 512, 384 };
         SDL_RenderCopy(topRen, topTex, nullptr, &topArt);
 
         // Timeline progress bar under preview in Anim mode
-        if (proj.modeAnim && !inGallery) {
-            SDL_Rect barBg{ 64, 439, 512, 6 };
-            SDL_SetRenderDrawColor(topRen, 50, 48, 62, 255);
+        if (proj.modeAnim && !inGallery && !inHatena) {
+            SDL_Rect barBg{ 64, 439, 512, 8 };
+            SDL_SetRenderDrawColor(topRen, 255, 253, 247, 255);
             SDL_RenderFillRect(topRen, &barBg);
-            int segW = std::max(8, 512 / (int)proj.frames.size());
+            int segW = std::max(10, 512 / (int)proj.frames.size());
             int segX = 64 + (int)((double)curFrame / std::max(1, (int)proj.frames.size()) * 512.0);
-            SDL_Rect barFg{ segX, 439, std::min(segW, 576 - segX), 6 };
+            SDL_Rect barFg{ segX, 439, std::min(segW, 576 - segX), 8 };
             SDL_SetRenderDrawColor(topRen, playing ? green.r : orange.r, playing ? green.g : orange.g, playing ? green.b : orange.b, 255);
             SDL_RenderFillRect(topRen, &barFg);
+            SDL_SetRenderDrawColor(topRen, ink.r, ink.g, ink.b, 255);
+            SDL_RenderDrawRect(topRen, &barBg);
         }
 
         // Bottom status / toast bar on top screen
         if (now < toastUntilMs && !toastText.empty()) {
-            drawText(topRen, fontMed, toastText, 24, 452, green);
+            SDL_Rect tPill{ 16, 449, 608, 26 };
+            SDL_SetRenderDrawColor(topRen, orange.r, orange.g, orange.b, 255);
+            SDL_RenderFillRect(topRen, &tPill);
+            drawThickBorder(topRen, tPill, ink, 2);
+            drawTextCentered(topRen, fontSmall, toastText, tPill, white);
         } else if (inHatena && !hatenaPosts.empty()) {
             const HatenaPost& hp = hatenaPosts[hatenaSel];
             std::ostringstream sInfo;
-            sInfo << hp.title << "   by " << hp.author << "   |   A: Remix   Y: Star   B: Back";
-            drawText(topRen, fontSmall, sInfo.str(), 20, 454, amber);
+            sInfo << hp.title << "  by " << hp.author << "   |   A: Remix   Y: Star   B: Back";
+            drawText(topRen, fontSmall, sInfo.str(), 20, 453, ink);
         } else {
-            drawText(topRen, fontSmall, "L:Undo  R:Redo  Y:Eraser  X:Onion/Grid  A:Play  SEL:Save  START:Exit", 20, 454, gray);
+            drawText(topRen, fontSmall, "L:Undo  R:Redo  Y:Eraser  X:Onion/Grid  A:Play  SEL:Save  START:Exit", 20, 453, muted);
         }
         SDL_RenderPresent(topRen);
 
-        // --- BOTTOM SCREEN: Touch Canvas + Flipnote Studio Toolbar ---
+        // --- BOTTOM SCREEN: Classic DSi Flipnote Studio Touch Editor ---
         if (botRen) {
-            SDL_SetRenderDrawColor(botRen, 28, 26, 34, 255);
-            SDL_RenderClear(botRen);
-
-            SDL_Color hatenaBlue{ 43, 122, 228, 255 };
+            drawDeskBackground(botRen);
 
             if (oskPurpose != OSK_NONE) {
                 const char* oskHdr = (oskPurpose == OSK_TITLE) ? "Enter Flipnote Title (Upload)"
                     : ((oskPurpose == OSK_NICK) ? "Enter Your Nickname" : "Enter Hatena Server URL");
-                drawText(botRen, fontBig, oskHdr, 20, 14, orange);
+                drawText(botRen, fontBig, oskHdr, 20, 14, ink);
 
-                SDL_Rect inpBox{ 16, 54, 608, 56 };
-                SDL_SetRenderDrawColor(botRen, 18, 18, 26, 255);
+                SDL_Rect inpBox{ 16, 52, 608, 56 };
+                SDL_SetRenderDrawColor(botRen, creamCard.r, creamCard.g, creamCard.b, 255);
                 SDL_RenderFillRect(botRen, &inpBox);
-                SDL_SetRenderDrawColor(botRen, orange.r, orange.g, orange.b, 255);
-                SDL_RenderDrawRect(botRen, &inpBox);
-                drawText(botRen, fontBig, oskBuffer + "_", 28, 68, white);
+                drawThickBorder(botRen, inpBox, orange, 3);
+                drawText(botRen, fontBig, oskBuffer + "_", 28, 66, ink);
 
                 static const char* ROWS_LO[4] = {
                     "1234567890",
@@ -2290,7 +2404,7 @@ int main(int, char**) {
                 const char** rows = oskUpper ? ROWS_HI : ROWS_LO;
                 for (int r = 0; r < 4; ++r) {
                     for (int c = 0; c < 10; ++c) {
-                        SDL_Rect kr{ 16 + c * 61, 134 + r * 58, 57, 52 };
+                        SDL_Rect kr{ 16 + c * 61, 132 + r * 58, 57, 52 };
                         drawFlipButton(botRen, fontBig, kr, std::string(1, rows[r][c]), false);
                     }
                 }
@@ -2299,36 +2413,41 @@ int main(int, char**) {
                 drawFlipButton(botRen, fontMed, { 294, 372, 102, 48 }, "Del", false);
                 drawFlipButton(botRen, fontMed, { 402, 372, 106, 48 }, "Cancel", false);
                 drawFlipButton(botRen, fontMed, { 514, 372, 110, 48 }, oskPurpose == OSK_TITLE ? "Send!" : "OK", true, true, green);
-                drawText(botRen, fontSmall, "Tap keys to type  |  A: Confirm  |  B: Cancel", 20, 444, gray);
+                drawText(botRen, fontSmall, "Tap keys to type  |  A: Confirm  |  B: Cancel", 20, 444, muted);
             } else if (inHatenaSetup) {
                 drawFlipButton(botRen, fontMed, btnGalBack, "Back", false);
-                drawText(botRen, fontBig, "Hatena Server Setup", 124, 17, white);
+                drawText(botRen, fontBig, "Hatena Server Setup", 124, 17, ink);
 
                 auto drawCfgCard = [&](SDL_Rect r, const char* lbl, const std::string& val, SDL_Color accent) {
-                    SDL_SetRenderDrawColor(botRen, 38, 38, 50, 255);
+                    SDL_Rect sh{ r.x + 3, r.y + 3, r.w, r.h };
+                    SDL_SetRenderDrawColor(botRen, 192, 182, 162, 255);
+                    SDL_RenderFillRect(botRen, &sh);
+                    SDL_SetRenderDrawColor(botRen, creamCard.r, creamCard.g, creamCard.b, 255);
                     SDL_RenderFillRect(botRen, &r);
+                    SDL_Rect stripe{ r.x, r.y, 8, r.h };
                     SDL_SetRenderDrawColor(botRen, accent.r, accent.g, accent.b, 255);
-                    SDL_RenderDrawRect(botRen, &r);
-                    drawText(botRen, fontSmall, lbl, r.x + 16, r.y + 12, accent);
-                    drawText(botRen, fontBig, val, r.x + 16, r.y + 42, white);
+                    SDL_RenderFillRect(botRen, &stripe);
+                    drawThickBorder(botRen, r, ink, 2);
+                    drawText(botRen, fontSmall, lbl, r.x + 20, r.y + 12, accent);
+                    drawText(botRen, fontBig, val, r.x + 20, r.y + 42, ink);
                 };
                 drawCfgCard(btnSetupServer, "Server URL (tap to edit)", hatenaCfg.serverUrl, hatenaBlue);
-                drawCfgCard(btnSetupNick, "Your Nickname (tap to edit)", hatenaCfg.nick, amber);
+                drawCfgCard(btnSetupNick, "Your Nickname (tap to edit)", hatenaCfg.nick, orange);
                 drawFlipButton(botRen, fontMed, btnSetupTest, "Test Connection", true, true, hatenaBlue);
                 drawFlipButton(botRen, fontMed, btnSetupDone, "Save & Browse", true, true, green);
-                drawText(botRen, fontSmall, "Device ID: " + hatenaCfg.deviceId + "  (saved in hatena.conf)", 24, 362, gray);
+                drawText(botRen, fontSmall, "Device ID: " + hatenaCfg.deviceId + "  (saved in hatena.conf)", 24, 362, muted);
             } else if (inHatena) {
                 drawFlipButton(botRen, fontSmall, btnHatBack, "Back", false);
-                drawFlipButton(botRen, fontSmall, btnHatNew, "New", hatenaSort == "new", true, hatenaBlue);
-                drawFlipButton(botRen, fontSmall, btnHatTop, "Top *", hatenaSort == "top", true, hatenaBlue);
-                drawFlipButton(botRen, fontSmall, btnHatMine, "Mine", hatenaSort == "mine", true, hatenaBlue);
+                drawFlipButton(botRen, fontSmall, btnHatNew, "New", hatenaSort == "new", true, orange);
+                drawFlipButton(botRen, fontSmall, btnHatTop, "Top *", hatenaSort == "top", true, orange);
+                drawFlipButton(botRen, fontSmall, btnHatMine, "Mine", hatenaSort == "mine", true, orange);
                 drawFlipButton(botRen, fontSmall, btnHatRef, "Reload", false);
                 drawFlipButton(botRen, fontSmall, btnHatUp, "+ Upload", true, true, green);
                 drawFlipButton(botRen, fontSmall, btnHatSetup, "Setup", false);
 
                 bool hasPost = !hatenaPosts.empty();
                 bool isMine = hasPost && hatenaPosts[hatenaSel].isMine;
-                drawFlipButton(botRen, fontSmall, btnHatStar, "* Star", hasPost, hasPost, SDL_Color{185, 130, 28, 255});
+                drawFlipButton(botRen, fontSmall, btnHatStar, "* Star", hasPost, hasPost, gold);
                 drawFlipButton(botRen, fontSmall, btnHatRemix, "Open / Remix", hasPost, hasPost, hatenaBlue);
                 drawFlipButton(botRen, fontSmall, btnHatReport, "Report", false, hasPost);
                 drawFlipButton(botRen, fontSmall, btnHatDel, "Del", false, isMine);
@@ -2336,9 +2455,13 @@ int main(int, char**) {
                 drawFlipButton(botRen, fontSmall, btnHatPgDn, "Down", false, hasPost);
 
                 if (hatenaPosts.empty()) {
-                    drawText(botRen, fontMed, hatenaStatusMsg.empty() ? "No Flipnotes found." : hatenaStatusMsg, 24, 210, amber);
-                    drawText(botRen, fontSmall, "Server: " + hatenaCfg.serverUrl, 24, 248, gray);
-                    drawText(botRen, fontSmall, "Tap Setup to enter your Proxmox / Cloudflare server URL.", 24, 276, gray);
+                    SDL_Rect eCard{ 24, 140, 592, 160 };
+                    SDL_SetRenderDrawColor(botRen, creamCard.r, creamCard.g, creamCard.b, 255);
+                    SDL_RenderFillRect(botRen, &eCard);
+                    drawThickBorder(botRen, eCard, ink, 2);
+                    drawText(botRen, fontMed, hatenaStatusMsg.empty() ? "No Flipnotes found." : hatenaStatusMsg, 44, 174, orange);
+                    drawText(botRen, fontSmall, "Server: " + hatenaCfg.serverUrl, 44, 212, ink);
+                    drawText(botRen, fontSmall, "Tap Setup to enter your Proxmox / Cloudflare server URL.", 44, 242, muted);
                 } else {
                     for (int r = 0; r < 5; ++r) {
                         int idx = hatenaScroll + r;
@@ -2346,28 +2469,38 @@ int main(int, char**) {
                         const HatenaPost& hp = hatenaPosts[idx];
                         bool isSel = (idx == hatenaSel);
                         SDL_Rect rowR{ 10, 88 + r * 70, 620, 64 };
-                        SDL_SetRenderDrawColor(botRen, isSel ? 46 : 36, isSel ? 50 : 36, isSel ? 72 : 46, 255);
+                        SDL_Rect sh{ rowR.x + 2, rowR.y + 2, rowR.w, rowR.h };
+                        SDL_SetRenderDrawColor(botRen, 192, 182, 162, 255);
+                        SDL_RenderFillRect(botRen, &sh);
+                        SDL_SetRenderDrawColor(botRen, isSel ? warmTint.r : creamCard.r, isSel ? warmTint.g : creamCard.g, isSel ? warmTint.b : creamCard.b, 255);
                         SDL_RenderFillRect(botRen, &rowR);
-                        SDL_SetRenderDrawColor(botRen, isSel ? hatenaBlue.r : 68, isSel ? hatenaBlue.g : 68, isSel ? hatenaBlue.b : 84, 255);
-                        SDL_RenderDrawRect(botRen, &rowR);
+                        SDL_Rect stripe{ rowR.x, rowR.y, 6, rowR.h };
+                        SDL_SetRenderDrawColor(botRen, isSel ? orange.r : hatenaBlue.r, isSel ? orange.g : hatenaBlue.g, isSel ? orange.b : hatenaBlue.b, 255);
+                        SDL_RenderFillRect(botRen, &stripe);
+                        drawThickBorder(botRen, rowR, ink, 2);
 
-                        drawText(botRen, fontMed, hp.title, rowR.x + 14, rowR.y + 10, isSel ? white : gray);
+                        drawText(botRen, fontMed, hp.title, rowR.x + 16, rowR.y + 10, ink);
                         std::string starStr = "* " + std::to_string(hp.stars);
-                        int sw = 0, sh = 0;
-                        if (fontMed) TTF_SizeUTF8(fontMed, starStr.c_str(), &sw, &sh);
-                        drawText(botRen, fontMed, starStr, rowR.x + rowR.w - 16 - sw, rowR.y + 10, amber);
+                        int sw = 0, sh2 = 0;
+                        if (fontMed) TTF_SizeUTF8(fontMed, starStr.c_str(), &sw, &sh2);
+                        SDL_Rect sPill{ rowR.x + rowR.w - 28 - sw, rowR.y + 8, sw + 18, 24 };
+                        SDL_SetRenderDrawColor(botRen, 255, 240, 175, 255);
+                        SDL_RenderFillRect(botRen, &sPill);
+                        SDL_SetRenderDrawColor(botRen, ink.r, ink.g, ink.b, 255);
+                        SDL_RenderDrawRect(botRen, &sPill);
+                        drawTextCentered(botRen, fontSmall, starStr, sPill, SDL_Color{140, 82, 0, 255});
 
                         std::ostringstream sub;
                         sub << "by " << hp.author << "   |   " << hp.frames << "f @ " << hp.fps << " FPS";
                         if (hp.isMine) sub << "   [MINE]";
-                        drawText(botRen, fontSmall, sub.str(), rowR.x + 14, rowR.y + 38, isSel ? amber : gray);
+                        drawText(botRen, fontSmall, sub.str(), rowR.x + 16, rowR.y + 38, muted);
                     }
                 }
                 std::string foot = "Nick: " + hatenaCfg.nick + "  |  " + hatenaCfg.serverUrl;
-                drawText(botRen, fontTiny, foot, 14, 452, gray);
+                drawText(botRen, fontTiny, foot, 14, 452, muted);
             } else if (inExportMenu) {
                 drawFlipButton(botRen, fontMed, btnGalBack, "Back", false);
-                drawText(botRen, fontBig, "Export Format", 124, 17, white);
+                drawText(botRen, fontBig, "Export Format", 124, 17, ink);
 
                 const char* expTitles[4] = {
                     "PNG Image  (512x384)",
@@ -2388,25 +2521,27 @@ int main(int, char**) {
                 SDL_Color expCols[4] = {
                     green,
                     orange,
-                    SDL_Color{ 90, 175, 250, 255 },
-                    SDL_Color{ 185, 130, 255, 255 }
+                    hatenaBlue,
+                    SDL_Color{ 148, 72, 220, 255 }
                 };
 
                 for (int i = 0; i < 4; ++i) {
                     SDL_Rect optR{ 24, 66 + i * 88, 592, 76 };
                     bool isSel = (i == exportSel);
-                    SDL_SetRenderDrawColor(botRen, isSel ? 54 : 38, isSel ? 50 : 38, isSel ? 64 : 48, 255);
+                    SDL_Rect sh{ optR.x + 3, optR.y + 3, optR.w, optR.h };
+                    SDL_SetRenderDrawColor(botRen, 192, 182, 162, 255);
+                    SDL_RenderFillRect(botRen, &sh);
+                    SDL_SetRenderDrawColor(botRen, isSel ? warmTint.r : creamCard.r, isSel ? warmTint.g : creamCard.g, isSel ? warmTint.b : creamCard.b, 255);
                     SDL_RenderFillRect(botRen, &optR);
-                    SDL_Rect stripe{ optR.x, optR.y, 6, optR.h };
+                    SDL_Rect stripe{ optR.x, optR.y, 8, optR.h };
                     SDL_SetRenderDrawColor(botRen, expCols[i].r, expCols[i].g, expCols[i].b, 255);
                     SDL_RenderFillRect(botRen, &stripe);
-                    SDL_SetRenderDrawColor(botRen, isSel ? white.r : expCols[i].r, isSel ? white.g : expCols[i].g, isSel ? white.b : expCols[i].b, 255);
-                    SDL_RenderDrawRect(botRen, &optR);
+                    drawThickBorder(botRen, optR, isSel ? orange : ink, 2);
 
-                    drawText(botRen, fontBig, expTitles[i], optR.x + 20, optR.y + 12, expCols[i]);
-                    drawText(botRen, fontSmall, expDescs[i], optR.x + 20, optR.y + 44, isSel ? white : gray);
+                    drawText(botRen, fontBig, expTitles[i], optR.x + 22, optR.y + 12, expCols[i]);
+                    drawText(botRen, fontSmall, expDescs[i], optR.x + 22, optR.y + 44, isSel ? ink : muted);
                 }
-                drawText(botRen, fontSmall, "Saved to /data/screenshots/   |   Tap or A: Export   |   B: Back", 24, 444, gray);
+                drawText(botRen, fontSmall, "Saved to /data/screenshots/   |   Tap or A: Export   |   B: Back", 24, 444, muted);
             } else if (inGallery) {
                 drawFlipButton(botRen, fontMed, btnGalBack, "Back", false);
                 drawFlipButton(botRen, fontMed, btnGalOpen, "Open", !galleryItems.empty(), !galleryItems.empty(), green);
@@ -2415,7 +2550,7 @@ int main(int, char**) {
                 drawFlipButton(botRen, fontMed, btnGalDn, "Down", false, !galleryItems.empty());
 
                 if (galleryItems.empty()) {
-                    drawText(botRen, fontBig, "No saved projects yet.", 180, 210, gray);
+                    drawText(botRen, fontBig, "No saved projects yet.", 180, 210, muted);
                 } else {
                     for (int r = 0; r < 6; ++r) {
                         int idx = galleryScroll + r;
@@ -2423,20 +2558,22 @@ int main(int, char**) {
                         const GalleryItem& gi = galleryItems[idx];
                         bool isSel = (idx == gallerySel);
                         SDL_Rect rowR{ 16, 64 + r * 62, 608, 56 };
-                        SDL_SetRenderDrawColor(botRen, isSel ? 58 : 38, isSel ? 46 : 38, isSel ? 42 : 48, 255);
+                        SDL_Rect sh{ rowR.x + 2, rowR.y + 2, rowR.w, rowR.h };
+                        SDL_SetRenderDrawColor(botRen, 192, 182, 162, 255);
+                        SDL_RenderFillRect(botRen, &sh);
+                        SDL_SetRenderDrawColor(botRen, isSel ? warmTint.r : creamCard.r, isSel ? warmTint.g : creamCard.g, isSel ? warmTint.b : creamCard.b, 255);
                         SDL_RenderFillRect(botRen, &rowR);
-                        SDL_SetRenderDrawColor(botRen, isSel ? orange.r : 72, isSel ? orange.g : 72, isSel ? orange.b : 88, 255);
-                        SDL_RenderDrawRect(botRen, &rowR);
+                        drawThickBorder(botRen, rowR, isSel ? orange : ink, 2);
 
                         std::ostringstream l1, l2;
                         l1 << gi.filename;
                         l2 << (gi.modeAnim ? "Anim" : "Paint") << "  |  "
                            << gi.frameCount << (gi.frameCount == 1 ? " frame" : " frames");
-                        drawText(botRen, fontMed, l1.str(), rowR.x + 14, rowR.y + 8, isSel ? white : gray);
-                        drawText(botRen, fontSmall, l2.str(), rowR.x + 14, rowR.y + 32, isSel ? amber : gray);
+                        drawText(botRen, fontMed, l1.str(), rowR.x + 14, rowR.y + 8, ink);
+                        drawText(botRen, fontSmall, l2.str(), rowR.x + 14, rowR.y + 32, isSel ? orange : muted);
                     }
                 }
-                drawText(botRen, fontSmall, "Tap item to preview on top screen, tap again or Open to load", 20, 448, gray);
+                drawText(botRen, fontSmall, "Tap item to preview on top screen, tap again or Open to load", 20, 448, muted);
             } else {
                 // Top bar
                 drawFlipButton(botRen, fontSmall, btnModePaint, "Paint", !proj.modeAnim);
@@ -2452,41 +2589,42 @@ int main(int, char**) {
                 drawFlipButton(botRen, fontSmall, btnExp, "Exp", inExportMenu);
                 drawFlipButton(botRen, fontSmall, btnOnline, "Online", true, true, hatenaBlue);
 
-                // Left rail: Tools & Undo/Redo
+                // Left rail: Tools & Undo/Redo with crisp DSi pixel icons
                 for (int i = 0; i < 5; ++i) {
-                    drawFlipButton(botRen, fontSmall, btnTools[i], TOOL_LABELS[i], (int)tool == i);
+                    drawToolButton(botRen, fontTiny, btnTools[i], TOOL_LABELS[i], i, (int)tool == i);
                 }
-                drawFlipButton(botRen, fontSmall, btnUndo, "Undo", false, !undoStack.empty());
-                drawFlipButton(botRen, fontSmall, btnRedo, "Redo", false, !redoStack.empty());
+                drawToolButton(botRen, fontTiny, btnUndo, "Undo", 5, false, !undoStack.empty());
+                drawToolButton(botRen, fontTiny, btnRedo, "Redo", 6, false, !redoStack.empty());
 
-                // Right rail: 4 Flipnote colors
+                // Right rail: 4 Flipnote ink swatches with chunky black border & orange selection ring
                 for (int i = 0; i < 4; ++i) {
                     SDL_Rect r = btnCols[i];
+                    SDL_Rect sh{ r.x + 2, r.y + 2, r.w, r.h };
+                    SDL_SetRenderDrawColor(botRen, 188, 178, 158, 255);
+                    SDL_RenderFillRect(botRen, &sh);
                     SDL_Color cc = argbToColor(paletteARGB((uint8_t)(i + 1), proj.paperDark));
                     SDL_SetRenderDrawColor(botRen, cc.r, cc.g, cc.b, 255);
                     SDL_RenderFillRect(botRen, &r);
                     bool sel = (curInk == (uint8_t)(i + 1)) && (tool != TOOL_ERASER);
                     if (sel) {
-                        SDL_SetRenderDrawColor(botRen, 255, 210, 60, 255);
-                        SDL_RenderDrawRect(botRen, &r);
-                        SDL_Rect r2{ r.x + 1, r.y + 1, r.w - 2, r.h - 2 };
-                        SDL_RenderDrawRect(botRen, &r2);
-                        SDL_Rect r3{ r.x + 2, r.y + 2, r.w - 4, r.h - 4 };
-                        SDL_RenderDrawRect(botRen, &r3);
+                        drawThickBorder(botRen, r, orange, 3);
+                        SDL_Rect inner{ r.x + 3, r.y + 3, r.w - 6, r.h - 6 };
+                        SDL_SetRenderDrawColor(botRen, 255, 253, 247, 255);
+                        SDL_RenderDrawRect(botRen, &inner);
                     } else {
-                        SDL_SetRenderDrawColor(botRen, 110, 110, 128, 255);
-                        SDL_RenderDrawRect(botRen, &r);
+                        drawThickBorder(botRen, r, ink, 2);
                     }
                 }
 
-                // Right rail: 4 Brush sizes with visual dot indicators
-                const int dotSizes[4] = { 3, 6, 11, 16 };
+                // Right rail: 4 Brush sizes with dark/white dot indicators
+                const int dotSizes[4] = { 3, 6, 11, 15 };
                 for (int i = 0; i < 4; ++i) {
                     SDL_Rect r = btnSizes[i];
-                    drawFlipButton(botRen, fontTiny, r, "", sizeIdx == i);
+                    bool sel = (sizeIdx == i);
+                    drawFlipButton(botRen, fontTiny, r, "", sel);
                     int ds = dotSizes[i];
                     SDL_Rect dot{ r.x + (r.w - ds) / 2, r.y + (r.h - ds) / 2, ds, ds };
-                    SDL_SetRenderDrawColor(botRen, 255, 255, 255, 255);
+                    SDL_SetRenderDrawColor(botRen, sel ? 255 : 30, sel ? 255 : 27, sel ? 255 : 24, 255);
                     SDL_RenderFillRect(botRen, &dot);
                 }
 
@@ -2495,11 +2633,14 @@ int main(int, char**) {
                 SDL_Color bgC = argbToColor(paletteARGB(0, proj.paperDark));
                 for (int i = 0; i < 4; ++i) {
                     SDL_Rect r = btnPats[i];
+                    SDL_Rect sh{ r.x + 2, r.y + 2, r.w, r.h };
+                    SDL_SetRenderDrawColor(botRen, 188, 178, 158, 255);
+                    SDL_RenderFillRect(botRen, &sh);
                     SDL_SetRenderDrawColor(botRen, bgC.r, bgC.g, bgC.b, 255);
                     SDL_RenderFillRect(botRen, &r);
                     SDL_SetRenderDrawColor(botRen, inkC.r, inkC.g, inkC.b, 255);
-                    for (int py = 3; py < r.h - 3; py += 2) {
-                        for (int px = 3; px < r.w - 3; px += 2) {
+                    for (int py = 4; py < r.h - 4; py += 2) {
+                        for (int px = 4; px < r.w - 4; px += 2) {
                             if (patternMatches(px / 2, py / 2, (PatternType)i)) {
                                 SDL_Rect cell{ r.x + px, r.y + py, 2, 2 };
                                 SDL_RenderFillRect(botRen, &cell);
@@ -2507,19 +2648,14 @@ int main(int, char**) {
                         }
                     }
                     bool sel = ((int)curPat == i);
-                    SDL_SetRenderDrawColor(botRen, sel ? 255 : 100, sel ? 180 : 100, sel ? 50 : 118, 255);
-                    SDL_RenderDrawRect(botRen, &r);
-                    if (sel) {
-                        SDL_Rect r2{ r.x + 1, r.y + 1, r.w - 2, r.h - 2 };
-                        SDL_RenderDrawRect(botRen, &r2);
-                    }
+                    drawThickBorder(botRen, r, sel ? orange : ink, sel ? 3 : 2);
                 }
-                drawText(botRen, fontTiny, "Pattern", 584, 405, gray);
+                drawText(botRen, fontTiny, "Pattern", 584, 405, ink);
 
-                // Canvas border + 512x384 interactive canvas
-                SDL_Rect cBrd{ canvasRect.x - 2, canvasRect.y - 2, canvasRect.w + 4, canvasRect.h + 4 };
-                SDL_SetRenderDrawColor(botRen, playing ? green.r : orange.r, playing ? green.g : orange.g, playing ? green.b : orange.b, 255);
-                SDL_RenderDrawRect(botRen, &cBrd);
+                // Canvas border (chunky 3px Flipnote notebook frame) + 512x384 interactive canvas
+                SDL_Rect cBrd{ canvasRect.x - 3, canvasRect.y - 3, canvasRect.w + 6, canvasRect.h + 6 };
+                SDL_SetRenderDrawColor(botRen, playing ? green.r : ink.r, playing ? green.g : ink.g, playing ? green.b : ink.b, 255);
+                SDL_RenderFillRect(botRen, &cBrd);
                 SDL_RenderCopy(botRen, botTex, nullptr, &canvasRect);
 
                 // Bottom bar
@@ -2543,7 +2679,7 @@ int main(int, char**) {
                     std::ostringstream st;
                     st << TOOL_LABELS[(int)tool] << " " << (BRUSH_RADII[sizeIdx] * 2 + 1) << "px  |  "
                        << patNames[(int)curPat];
-                    drawText(botRen, fontMed, st.str(), 184, 448, gray);
+                    drawText(botRen, fontMed, st.str(), 184, 448, ink);
                     drawFlipButton(botRen, fontSmall, btnToAnim, "Animate ->", true, true, orange);
                 }
             }

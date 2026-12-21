@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 RGDS Hatena Server — lightweight Flipnote sharing server for Anbernic RG DS Plus (BananaOS).
-Stores .flp animations on disk + metadata in SQLite. Includes Web Gallery (live HTML5 Canvas
-.flp player) and Admin moderation panel (/admin).
+Stores .flp animations on disk + metadata in SQLite. Includes a Flipnote Hatena–styled Web Gallery
+(live HTML5 Canvas .flp player, theatre modal, browser PNG export) and Admin panel (/admin).
 """
 import os
 import re
@@ -11,9 +11,8 @@ import struct
 import time
 from collections import defaultdict, deque
 from pathlib import Path
-from typing import Optional
 
-from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 
 DATA_DIR = Path(os.environ.get("HATENA_DATA_DIR", "./data")).resolve()
@@ -28,8 +27,21 @@ FPS_TABLE = [1, 2, 4, 6, 8, 12, 15]
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 FLP_DIR.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="RGDS Hatena", version="1.0.0")
+app = FastAPI(title="RGDS Hatena", version="1.2.1")
 upload_rate_log: dict[str, deque] = defaultdict(deque)
+
+
+def get_client_ip(request: Request) -> str:
+    """Respect Cloudflare Tunnel / reverse-proxy real client IP headers."""
+    if not request:
+        return "unknown"
+    cf_ip = request.headers.get("cf-connecting-ip", "").strip()
+    if cf_ip:
+        return cf_ip
+    xff = request.headers.get("x-forwarded-for", "").strip()
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
 
 
 def get_db() -> sqlite3.Connection:
@@ -114,7 +126,6 @@ def validate_flp(blob: bytes) -> tuple[int, int, int, int]:
         pos += 4
         if rle_len == 0 or (rle_len & 1) != 0 or pos + rle_len > len(blob):
             raise HTTPException(status_code=400, detail="Corrupted frame RLE")
-        # Quick pixel count check
         total_px = 0
         for i in range(pos, pos + rle_len, 2):
             total_px += blob[i]
@@ -216,7 +227,7 @@ async def upload_post(
     dev = sanitize_device_id(x_device_id)
     author = sanitize_text(x_author, 20, "Anon")
     title = sanitize_text(x_title, 32, "Untitled")
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = get_client_ip(request)
     check_rate_limit(f"ip:{client_ip}")
     check_rate_limit(f"dev:{dev}")
 
@@ -243,10 +254,10 @@ async def upload_post(
 
 
 @app.post("/api/posts/{post_id}/star", response_class=PlainTextResponse)
-def star_post(post_id: int, x_device_id: str = Header(default=""), request: Request = None):
+def star_post(post_id: int, request: Request, x_device_id: str = Header(default="")):
     dev = sanitize_device_id(x_device_id)
-    if dev == "anonymous" and request and request.client:
-        dev = "web_" + re.sub(r"[^a-zA-Z0-9]", "_", request.client.host)[:24]
+    if dev == "anonymous":
+        dev = "web_" + re.sub(r"[^a-zA-Z0-9]", "_", get_client_ip(request))[:32]
     with get_db() as conn:
         row = conn.execute("SELECT stars FROM posts WHERE id=? AND hidden=0", (post_id,)).fetchone()
         if not row:
@@ -326,42 +337,297 @@ WEB_GALLERY_HTML = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>RGDS Hatena — Flipnote Gallery</title>
+<title>RGDS Flipnote Hatena</title>
 <style>
-  body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#1a1820; color:#f2f2f7; }
-  header { background:#272431; border-bottom:3px solid #f26a21; padding:14px 20px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; }
-  h1 { margin:0; font-size:20px; display:flex; align-items:center; gap:10px; }
-  .pill { background:#f26a21; color:#fff; font-size:12px; padding:3px 8px; border-radius:999px; }
-  .tabs { display:flex; gap:8px; }
-  button { background:#353344; color:#f2f2f7; border:1px solid #56526b; border-radius:8px; padding:8px 14px; cursor:pointer; font-weight:600; }
-  button.active { background:#f26a21; border-color:#ffb07c; color:#fff; }
-  button:hover { filter:brightness(1.12); }
-  main { max-width:1180px; margin:20px auto; padding:0 16px 40px; display:grid; grid-template-columns:repeat(auto-fill, minmax(280px, 1fr)); gap:18px; }
-  .card { background:#262430; border:1px solid #3f3c50; border-radius:12px; overflow:hidden; display:flex; flex-direction:column; }
-  canvas { width:100%; aspect-ratio:4/3; image-rendering:pixelated; display:block; background:#f7f5ee; border-bottom:2px solid #f26a21; }
-  .meta { padding:12px; display:flex; flex-direction:column; gap:6px; }
-  .title { font-weight:700; font-size:15px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  .sub { color:#aaa7bd; font-size:13px; display:flex; justify-content:space-between; }
-  .actions { display:flex; gap:8px; margin-top:6px; }
-  .star-btn { background:#3d321c; border-color:#f5b950; color:#ffd479; flex:1; }
-  .dl-btn { text-decoration:none; background:#2c364c; border:1px solid #556a92; color:#cfe0ff; padding:7px 12px; border-radius:8px; font-size:13px; font-weight:600; }
-  .empty { grid-column:1/-1; text-align:center; color:#9d99b2; padding:60px 10px; font-size:16px; }
+  :root {
+    --orange: #ff6b00;
+    --orange-dark: #d95500;
+    --paper: #f7f5ee;
+    --desk: #efeadd;
+    --ink: #1e1b18;
+    --muted: #6c655a;
+    --gold: #ffb800;
+    --red: #e8242c;
+    --blue: #1e57f0;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: "Trebuchet MS", "Segoe UI", system-ui, sans-serif;
+    color: var(--ink);
+    background-color: var(--desk);
+    background-image: radial-gradient(#d4ccb8 1.4px, transparent 1.4px);
+    background-size: 16px 16px;
+  }
+  header {
+    background: var(--orange);
+    border-bottom: 4px solid var(--ink);
+    box-shadow: 0 4px 0 rgba(30,27,24,0.16);
+    position: sticky;
+    top: 0;
+    z-index: 20;
+  }
+  .spiral-top {
+    height: 10px;
+    background-image: repeating-linear-gradient(90deg, transparent 0 12px, #fffdf7 12px 20px, transparent 20px 32px);
+    border-bottom: 2px solid var(--orange-dark);
+    opacity: 0.9;
+  }
+  .hdr-inner {
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 10px 16px 12px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    color: #fff;
+    text-shadow: 2px 2px 0 var(--ink);
+  }
+  .brand h1 { margin: 0; font-size: 22px; letter-spacing: 0.3px; }
+  .badge {
+    background: #fffdf7;
+    color: var(--orange);
+    text-shadow: none;
+    font-size: 11px;
+    font-weight: 800;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 2px solid var(--ink);
+  }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .search {
+    background: #fffdf7;
+    border: 2px solid var(--ink);
+    border-radius: 10px;
+    padding: 7px 11px;
+    font-size: 14px;
+    color: var(--ink);
+    min-width: 180px;
+    box-shadow: inset 0 2px 0 rgba(0,0,0,0.08);
+  }
+  .btn {
+    background: #fffdf7;
+    color: var(--ink);
+    border: 2px solid var(--ink);
+    border-radius: 10px;
+    padding: 7px 14px;
+    font-size: 14px;
+    font-weight: 800;
+    cursor: pointer;
+    box-shadow: 0 3px 0 var(--ink);
+    transition: transform 0.06s, box-shadow 0.06s;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+  }
+  .btn:active { transform: translateY(2px); box-shadow: 0 1px 0 var(--ink); }
+  .btn.active { background: #ffe35c; color: var(--ink); }
+  .btn.orange { background: var(--orange); color: #fff; }
+  .btn.star { background: #fff4c2; color: #8c5200; }
+  .btn.star.pop { transform: scale(1.08); background: #ffd84d; }
+  .btn.blue { background: #e6efff; color: #123fa8; }
+
+  .subbar {
+    max-width: 1180px;
+    margin: 14px auto 0;
+    padding: 0 16px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 700;
+  }
+  main {
+    max-width: 1180px;
+    margin: 12px auto 48px;
+    padding: 0 16px;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(272px, 1fr));
+    gap: 20px;
+  }
+  .card {
+    background: #fffdf7;
+    border: 3px solid var(--ink);
+    border-radius: 14px;
+    box-shadow: 4px 5px 0 rgba(30,27,24,0.18);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .card-rings {
+    height: 14px;
+    background: #fff4df;
+    border-bottom: 2px solid var(--ink);
+    background-image: radial-gradient(circle at 12px 7px, var(--ink) 3.5px, transparent 4px);
+    background-size: 24px 14px;
+  }
+  .stage {
+    position: relative;
+    cursor: pointer;
+    border-bottom: 2px solid var(--ink);
+    background: var(--paper);
+  }
+  .stage canvas {
+    width: 100%;
+    aspect-ratio: 4/3;
+    image-rendering: pixelated;
+    display: block;
+  }
+  .fps-tag {
+    position: absolute;
+    right: 8px;
+    bottom: 8px;
+    background: rgba(30,27,24,0.85);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 800;
+    padding: 2px 7px;
+    border-radius: 6px;
+  }
+  .meta { padding: 11px 12px 12px; display: flex; flex-direction: column; gap: 6px; }
+  .title { font-weight: 900; font-size: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .author { font-size: 13px; color: var(--muted); display: flex; justify-content: space-between; font-weight: 700; }
+  .actions { display: flex; gap: 8px; margin-top: 6px; }
+  .actions .star { flex: 1; }
+  .empty {
+    grid-column: 1 / -1;
+    background: #fffdf7;
+    border: 3px dashed #b9b09a;
+    border-radius: 16px;
+    text-align: center;
+    color: var(--muted);
+    padding: 54px 16px;
+    font-size: 16px;
+    font-weight: 700;
+  }
+
+  /* DSi Flipnote Theatre Lightbox Modal */
+  .modal-bg {
+    position: fixed;
+    inset: 0;
+    background: rgba(24,20,16,0.72);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    z-index: 50;
+  }
+  .modal-bg.open { display: flex; }
+  .modal {
+    background: #fffdf7;
+    border: 4px solid var(--ink);
+    border-radius: 18px;
+    box-shadow: 8px 8px 0 var(--ink);
+    max-width: 580px;
+    width: 100%;
+    overflow: hidden;
+  }
+  .modal-hdr {
+    background: var(--orange);
+    color: #fff;
+    padding: 10px 14px;
+    border-bottom: 3px solid var(--ink);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+  }
+  .modal-hdr h2 { margin: 0; font-size: 18px; text-shadow: 1.5px 1.5px 0 var(--ink); }
+  .modal-body { padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+  #mCanvas {
+    width: 100%;
+    aspect-ratio: 4/3;
+    image-rendering: pixelated;
+    border: 3px solid var(--ink);
+    border-radius: 8px;
+    background: var(--paper);
+  }
+  .modal-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+  .frame-readout { font-weight: 900; font-size: 14px; color: var(--muted); }
 </style>
 </head>
 <body>
 <header>
-  <h1>RGDS Hatena <span class="pill">Flipnote Gallery</span></h1>
-  <div class="tabs">
-    <button id="btnNew" class="active" onclick="loadSort('new')">Newest</button>
-    <button id="btnTop" onclick="loadSort('top')">Top ★</button>
+  <div class="spiral-top"></div>
+  <div class="hdr-inner">
+    <div class="brand">
+      <svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true">
+        <circle cx="17" cy="17" r="15" fill="#fafafa" stroke="#1e1b18" stroke-width="3"/>
+        <path d="M2.5 17 A14.5 14.5 0 0 1 31.5 17 Z" fill="#e8242c"/>
+        <circle cx="17" cy="17" r="15" fill="none" stroke="#1e1b18" stroke-width="3"/>
+        <rect x="9" y="9" width="6" height="6" rx="2" fill="#fff" stroke="#1e1b18" stroke-width="2"/>
+        <rect x="19" y="9" width="6" height="6" rx="2" fill="#fff" stroke="#1e1b18" stroke-width="2"/>
+      </svg>
+      <h1>RGDS Flipnote Hatena</h1>
+      <span class="badge">DSI STUDIO</span>
+    </div>
+    <div class="controls">
+      <input id="searchBox" class="search" type="search" placeholder="Filter title or author..." oninput="renderFiltered()">
+      <button id="btnNew" class="btn active" onclick="loadSort('new')">Newest</button>
+      <button id="btnTop" class="btn" onclick="loadSort('top')">★ Top Stars</button>
+      <a class="btn" href="/admin">Admin</a>
+    </div>
   </div>
 </header>
+
+<div class="subbar">
+  <span id="countInfo">Loading memo pad...</span>
+  <span>Click any Flipnote for Theatre View &amp; PNG download</span>
+</div>
+
 <main id="grid"><div class="empty">Loading Flipnotes...</div></main>
+
+<div id="modalBg" class="modal-bg" onclick="if(event.target===this) closeModal()">
+  <div class="modal">
+    <div class="modal-hdr">
+      <h2 id="mTitle">Flipnote</h2>
+      <button class="btn" onclick="closeModal()">✕ Close</button>
+    </div>
+    <div class="modal-body">
+      <canvas id="mCanvas"></canvas>
+      <div class="modal-bar">
+        <div style="display:flex;gap:6px;align-items:center;">
+          <button id="mPlayBtn" class="btn orange" onclick="toggleModalPlay()">⏸ Pause</button>
+          <button class="btn" onclick="stepModal(-1)">◀</button>
+          <button class="btn" onclick="stepModal(1)">▶</button>
+          <span id="mFrameTxt" class="frame-readout">1 / 1</span>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button id="mStarBtn" class="btn star" onclick="starModal()">★ 0</button>
+          <button class="btn blue" onclick="downloadModalPng()">PNG</button>
+          <a id="mFlpLink" class="btn" href="#">.flp</a>
+        </div>
+      </div>
+      <div id="mAuthor" class="author"></div>
+    </div>
+  </div>
+</div>
+
 <script>
 const PAL_LIGHT = [[247,245,238],[22,22,28],[232,36,44],[30,87,240],[24,168,73]];
 const PAL_DARK  = [[22,22,28],[247,245,238],[255,61,69],[66,123,255],[46,212,104]];
 const FPS_TBL   = [1,2,4,6,8,12,15];
-let timers = [];
+let cardTimers = [];
+let allPosts = [];
+const flpCache = new Map();
+
+// Theatre modal state
+let modalPost = null, modalFlp = null, modalImgs = [], modalFrame = 0, modalPlaying = true, modalTimer = null;
 
 function parseFlp(buf) {
   const v = new DataView(buf);
@@ -387,11 +653,9 @@ function parseFlp(buf) {
   return { w, h, fps, paperDark, frames };
 }
 
-function playOnCanvas(canvas, flp) {
-  canvas.width = flp.w; canvas.height = flp.h;
-  const ctx = canvas.getContext('2d');
+function buildImageDatas(ctx, flp) {
   const pal = flp.paperDark ? PAL_DARK : PAL_LIGHT;
-  const imgs = flp.frames.map(fr => {
+  return flp.frames.map(fr => {
     const img = ctx.createImageData(flp.w, flp.h);
     const d = img.data;
     for (let i = 0; i < fr.length; i++) {
@@ -401,6 +665,12 @@ function playOnCanvas(canvas, flp) {
     }
     return img;
   });
+}
+
+function playOnCanvas(canvas, flp) {
+  canvas.width = flp.w; canvas.height = flp.h;
+  const ctx = canvas.getContext('2d');
+  const imgs = buildImageDatas(ctx, flp);
   let idx = 0;
   ctx.putImageData(imgs[0], 0, 0);
   if (imgs.length > 1) {
@@ -408,45 +678,146 @@ function playOnCanvas(canvas, flp) {
       idx = (idx + 1) % imgs.length;
       ctx.putImageData(imgs[idx], 0, 0);
     }, Math.max(50, Math.round(1000 / flp.fps)));
-    timers.push(id);
+    cardTimers.push(id);
   }
 }
 
-async function giveStar(id, btn) {
-  const res = await fetch('/api/posts/' + id + '/star', { method: 'POST' });
-  const txt = (await res.text()).trim().split('\\t');
-  if (txt.length >= 2) btn.textContent = '★ ' + txt[1];
+async function fetchFlp(id) {
+  if (flpCache.has(id)) return flpCache.get(id);
+  const buf = await (await fetch('/api/posts/' + id + '/file')).arrayBuffer();
+  const parsed = parseFlp(buf);
+  flpCache.set(id, parsed);
+  return parsed;
 }
 
-async function loadSort(sort) {
-  timers.forEach(clearInterval); timers = [];
-  document.getElementById('btnNew').classList.toggle('active', sort === 'new');
-  document.getElementById('btnTop').classList.toggle('active', sort === 'top');
+async function giveStar(post, btn) {
+  const res = await fetch('/api/posts/' + post.id + '/star', { method: 'POST' });
+  const txt = (await res.text()).trim().split('\\t');
+  if (txt.length >= 2) {
+    post.stars = parseInt(txt[1], 10) || post.stars;
+    btn.textContent = '★ ' + post.stars;
+    btn.classList.add('pop');
+    setTimeout(() => btn.classList.remove('pop'), 180);
+  }
+}
+
+async function openModal(post) {
+  modalPost = post;
+  modalFlp = await fetchFlp(post.id);
+  const cv = document.getElementById('mCanvas');
+  cv.width = modalFlp.w; cv.height = modalFlp.h;
+  modalImgs = buildImageDatas(cv.getContext('2d'), modalFlp);
+  modalFrame = 0;
+  modalPlaying = modalImgs.length > 1;
+  document.getElementById('mTitle').textContent = post.title;
+  document.getElementById('mAuthor').textContent = 'by ' + post.author + '  •  ' + modalFlp.frames.length + ' frames @ ' + modalFlp.fps + ' FPS';
+  document.getElementById('mStarBtn').textContent = '★ ' + post.stars;
+  document.getElementById('mFlpLink').href = '/api/posts/' + post.id + '/file';
+  drawModalFrame();
+  restartModalTimer();
+  document.getElementById('modalBg').classList.add('open');
+}
+
+function drawModalFrame() {
+  if (!modalImgs.length) return;
+  const cv = document.getElementById('mCanvas');
+  cv.getContext('2d').putImageData(modalImgs[modalFrame], 0, 0);
+  document.getElementById('mFrameTxt').textContent = (modalFrame + 1) + ' / ' + modalImgs.length;
+  document.getElementById('mPlayBtn').textContent = modalPlaying ? '⏸ Pause' : '▶ Play';
+}
+
+function restartModalTimer() {
+  if (modalTimer) { clearInterval(modalTimer); modalTimer = null; }
+  if (modalPlaying && modalImgs.length > 1) {
+    modalTimer = setInterval(() => {
+      modalFrame = (modalFrame + 1) % modalImgs.length;
+      drawModalFrame();
+    }, Math.max(50, Math.round(1000 / modalFlp.fps)));
+  }
+}
+
+function toggleModalPlay() {
+  if (modalImgs.length <= 1) return;
+  modalPlaying = !modalPlaying;
+  drawModalFrame();
+  restartModalTimer();
+}
+
+function stepModal(delta) {
+  if (!modalImgs.length) return;
+  modalPlaying = false;
+  restartModalTimer();
+  modalFrame = (modalFrame + delta + modalImgs.length) % modalImgs.length;
+  drawModalFrame();
+}
+
+async function starModal() {
+  if (!modalPost) return;
+  await giveStar(modalPost, document.getElementById('mStarBtn'));
+  renderFiltered();
+}
+
+function downloadModalPng() {
+  if (!modalFlp || !modalImgs.length) return;
+  const c2 = document.createElement('canvas');
+  c2.width = modalFlp.w * 2; c2.height = modalFlp.h * 2;
+  const ctx2 = c2.getContext('2d');
+  ctx2.imageSmoothingEnabled = false;
+  ctx2.drawImage(document.getElementById('mCanvas'), 0, 0, c2.width, c2.height);
+  const a = document.createElement('a');
+  a.download = 'hatena_' + modalPost.id + '_f' + (modalFrame + 1) + '.png';
+  a.href = c2.toDataURL('image/png');
+  a.click();
+}
+
+function closeModal() {
+  if (modalTimer) { clearInterval(modalTimer); modalTimer = null; }
+  document.getElementById('modalBg').classList.remove('open');
+}
+
+function renderFiltered() {
+  cardTimers.forEach(clearInterval); cardTimers = [];
+  const q = (document.getElementById('searchBox').value || '').trim().toLowerCase();
+  const list = q ? allPosts.filter(p => p.title.toLowerCase().includes(q) || p.author.toLowerCase().includes(q)) : allPosts;
+  document.getElementById('countInfo').textContent = list.length + (list.length === 1 ? ' Flipnote' : ' Flipnotes') + ' on board';
   const grid = document.getElementById('grid');
-  grid.innerHTML = '<div class="empty">Loading...</div>';
-  const posts = await (await fetch('/api/posts?sort=' + sort + '&limit=60')).json();
-  if (!posts.length) {
-    grid.innerHTML = '<div class="empty">No Flipnotes uploaded yet! Open RGDS Flipnote -> Online -> Upload.</div>';
+  if (!list.length) {
+    grid.innerHTML = '<div class="empty">No Flipnotes yet! On your RG DS Plus open <b>RGDS Flipnote → Online → + Upload</b>.</div>';
     return;
   }
   grid.innerHTML = '';
-  for (const p of posts) {
+  for (const p of list) {
     const card = document.createElement('div'); card.className = 'card';
-    const cv = document.createElement('canvas'); card.appendChild(cv);
+    const rings = document.createElement('div'); rings.className = 'card-rings';
+    const stage = document.createElement('div'); stage.className = 'stage';
+    const cv = document.createElement('canvas');
+    const tag = document.createElement('span'); tag.className = 'fps-tag';
+    tag.textContent = p.frames > 1 ? (p.frames + 'f · ' + p.fps + 'fps') : 'PAINT';
+    stage.append(cv, tag);
+    stage.onclick = () => openModal(p);
+
     const meta = document.createElement('div'); meta.className = 'meta';
     const t = document.createElement('div'); t.className = 'title'; t.textContent = p.title;
-    const sub = document.createElement('div'); sub.className = 'sub';
-    sub.innerHTML = '<span>by ' + p.author.replace(/</g,'&lt;') + '</span><span>' + p.frames + 'f @ ' + p.fps + 'fps</span>';
+    const auth = document.createElement('div'); auth.className = 'author';
+    auth.innerHTML = '<span>✎ ' + p.author.replace(/</g,'&lt;') + '</span><span>#' + p.id + '</span>';
     const acts = document.createElement('div'); acts.className = 'actions';
-    const sb = document.createElement('button'); sb.className = 'star-btn'; sb.textContent = '★ ' + p.stars;
-    sb.onclick = () => giveStar(p.id, sb);
-    const dl = document.createElement('a'); dl.className = 'dl-btn'; dl.href = '/api/posts/' + p.id + '/file'; dl.textContent = '.flp';
+    const sb = document.createElement('button'); sb.className = 'btn star'; sb.textContent = '★ ' + p.stars;
+    sb.onclick = () => giveStar(p, sb);
+    const dl = document.createElement('a'); dl.className = 'btn blue'; dl.href = '/api/posts/' + p.id + '/file'; dl.textContent = '.flp';
     acts.append(sb, dl);
-    meta.append(t, sub, acts);
-    card.appendChild(meta);
+    meta.append(t, auth, acts);
+    card.append(rings, stage, meta);
     grid.appendChild(card);
-    fetch('/api/posts/' + p.id + '/file').then(r => r.arrayBuffer()).then(b => playOnCanvas(cv, parseFlp(b)));
+    fetchFlp(p.id).then(flp => playOnCanvas(cv, flp));
   }
+}
+
+async function loadSort(sort) {
+  document.getElementById('btnNew').classList.toggle('active', sort === 'new');
+  document.getElementById('btnTop').classList.toggle('active', sort === 'top');
+  document.getElementById('grid').innerHTML = '<div class="empty">Loading Flipnotes...</div>';
+  allPosts = await (await fetch('/api/posts?sort=' + sort + '&limit=60')).json();
+  renderFiltered();
 }
 loadSort('new');
 </script>
@@ -457,30 +828,35 @@ ADMIN_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>RGDS Hatena Admin</title>
+<title>RGDS Flipnote Hatena — Admin</title>
 <style>
-  body { font-family: system-ui, sans-serif; background:#181620; color:#eee; margin:20px; }
-  input, button { padding:8px 12px; border-radius:6px; border:1px solid #555; background:#2b2838; color:#fff; }
-  button.del { background:#a8242c; border-color:#ff6068; cursor:pointer; }
-  table { width:100%; border-collapse:collapse; margin-top:16px; }
-  th, td { border-bottom:1px solid #333; padding:8px; text-align:left; font-size:14px; }
+  body { font-family: "Trebuchet MS", system-ui, sans-serif; background:#efeadd; color:#1e1b18; margin:0; }
+  header { background:#ff6b00; color:#fff; padding:14px 20px; border-bottom:4px solid #1e1b18; display:flex; justify-content:space-between; align-items:center; }
+  .wrap { max-width:960px; margin:20px auto; padding:0 16px; }
+  input, button, a { padding:8px 12px; border-radius:8px; border:2px solid #1e1b18; background:#fffdf7; color:#1e1b18; font-weight:700; text-decoration:none; }
+  button.del { background:#e8242c; color:#fff; cursor:pointer; }
+  table { width:100%; border-collapse:collapse; margin-top:16px; background:#fffdf7; border:3px solid #1e1b18; }
+  th, td { border-bottom:2px solid #e0d9c8; padding:9px; text-align:left; font-size:14px; }
+  th { background:#fff0d4; }
 </style>
 </head>
 <body>
-<h2>RGDS Hatena — Moderation Panel</h2>
-<input id="key" type="password" placeholder="ADMIN_KEY">
-<button onclick="loadAdmin()">Load Posts</button>
-<div id="out"></div>
+<header><h2 style="margin:0;text-shadow:2px 2px 0 #1e1b18;">RGDS Flipnote Hatena — Moderation</h2><a href="/">← Back to Gallery</a></header>
+<div class="wrap">
+  <input id="key" type="password" placeholder="ADMIN_KEY">
+  <button onclick="loadAdmin()">Load Posts</button>
+  <div id="out"></div>
+</div>
 <script>
 async function loadAdmin() {
   const k = document.getElementById('key').value;
   const r = await fetch('/api/admin/posts', { headers: { 'X-Admin-Key': k }});
-  if (!r.ok) { document.getElementById('out').innerHTML = '<p style="color:#f66">Invalid admin key</p>'; return; }
+  if (!r.ok) { document.getElementById('out').innerHTML = '<p style="color:#c00;font-weight:700;">Invalid admin key</p>'; return; }
   const rows = await r.json();
   let html = '<table><tr><th>ID</th><th>Title</th><th>Author</th><th>Frames</th><th>Stars</th><th>Reports</th><th>Action</th></tr>';
   for (const p of rows) {
     html += `<tr><td>${p.id}</td><td>${p.title.replace(/</g,'&lt;')}</td><td>${p.author.replace(/</g,'&lt;')}</td>` +
-      `<td>${p.frames}f</td><td>★ ${p.stars}</td><td style="color:${p.reports>0?'#f66':'#aaa'}">${p.reports}</td>` +
+      `<td>${p.frames}f</td><td>★ ${p.stars}</td><td style="color:${p.reports>0?'#c00':'#666'}">${p.reports}</td>` +
       `<td><button class="del" onclick="delPost(${p.id})">Delete</button></td></tr>`;
   }
   html += '</table>';
