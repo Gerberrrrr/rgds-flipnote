@@ -28,9 +28,16 @@ static const int MAX_FRAMES = 99;
 static const int MAX_UNDO = 24;
 
 static const char* PROJECTS_DIR = "projects";
+static const char* SOUNDS_DIR = "sounds";
 static const char* AUTOSAVE_PATH = "projects/autosave.flp";
+static const char* BACKUP_CLEAR_PATH = "projects/backup_before_clear.flp";
 static const char* GALLERY_CONF_PATH = "gallery.conf";
 static const char* SCREENSHOTS_DIR = "/data/screenshots";
+
+static const int AUDIO_RATE = 8000;
+static const int MAX_BGM_SAMPLES = AUDIO_RATE * 60; // 60 s @ 8 kHz
+static const int MAX_SE_SAMPLES = AUDIO_RATE * 3;   // 3 s @ 8 kHz
+static const int MAX_SE_SLOTS = 8;                  // SE1..SE8 (8-bit mask per frame)
 
 // Indexed pixel values inside a Frame:
 // 0 = paper (white or black depending on paperDark)
@@ -292,17 +299,455 @@ static uint32_t swatchDisplayARGB(const SwatchColor& sc, bool paperDark) {
     return sc.argb ? sc.argb : paletteARGB(1, paperDark);
 }
 
+struct AudioTrack {
+    std::vector<int16_t> samples; // 8000 Hz mono S16 PCM in memory
+};
+
+static const int IMA_INDEX_TABLE[16] = {
+    -1, -1, -1, -1, 2, 4, 6, 8,
+    -1, -1, -1, -1, 2, 4, 6, 8
+};
+static const int IMA_STEP_TABLE[89] = {
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+    50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+    337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+    2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+};
+
+static void encodeImaAdpcm(const std::vector<int16_t>& pcm, std::vector<uint8_t>& out,
+                           int16_t& initPred, uint8_t& initIdx) {
+    out.clear();
+    initPred = 0;
+    initIdx = 0;
+    if (pcm.empty()) return;
+    out.assign((pcm.size() + 1) / 2, 0);
+    int pred = 0;
+    int idx = 0;
+    for (size_t i = 0; i < pcm.size(); ++i) {
+        int step = IMA_STEP_TABLE[idx];
+        int diff = (int)pcm[i] - pred;
+        int nib = 0;
+        if (diff < 0) { nib = 8; diff = -diff; }
+        int delta = step >> 3;
+        if (diff >= step) { nib |= 4; diff -= step; delta += step; }
+        step >>= 1;
+        if (diff >= step) { nib |= 2; diff -= step; delta += step; }
+        step >>= 1;
+        if (diff >= step) { nib |= 1; delta += step; }
+        if (nib & 8) pred -= delta; else pred += delta;
+        pred = std::clamp(pred, -32768, 32767);
+        idx = std::clamp(idx + IMA_INDEX_TABLE[nib], 0, 88);
+        if ((i & 1u) == 0) out[i >> 1] = (uint8_t)(nib & 0x0F);
+        else out[i >> 1] |= (uint8_t)((nib & 0x0F) << 4);
+    }
+}
+
+static void decodeImaAdpcm(const std::vector<uint8_t>& adpcm, size_t numSamples,
+                           int16_t initPred, uint8_t initIdx, std::vector<int16_t>& out) {
+    out.clear();
+    if (numSamples == 0 || adpcm.empty()) return;
+    out.resize(numSamples);
+    int pred = (int)initPred;
+    int idx = std::clamp((int)initIdx, 0, 88);
+    for (size_t i = 0; i < numSamples; ++i) {
+        size_t bi = i >> 1;
+        if (bi >= adpcm.size()) { out[i] = (int16_t)pred; continue; }
+        int nib = (i & 1u) ? ((adpcm[bi] >> 4) & 0x0F) : (adpcm[bi] & 0x0F);
+        int step = IMA_STEP_TABLE[idx];
+        int diff = step >> 3;
+        if (nib & 1) diff += step >> 2;
+        if (nib & 2) diff += step >> 1;
+        if (nib & 4) diff += step;
+        if (nib & 8) pred -= diff; else pred += diff;
+        pred = std::clamp(pred, -32768, 32767);
+        idx = std::clamp(idx + IMA_INDEX_TABLE[nib], 0, 88);
+        out[i] = (int16_t)pred;
+    }
+}
+
+// Pure C++ RIFF/WAVE loader supporting 8/16/24-bit PCM & 32-bit float, mono/stereo -> 8000 Hz mono S16
+static bool loadWavTo8kMono(const std::string& path, std::vector<int16_t>& out, int maxSamples) {
+    out.clear();
+    std::ifstream f(path, std::ios::binary);
+    if (!f.is_open()) return false;
+    f.seekg(0, std::ios::end);
+    std::streamoff fsize = f.tellg();
+    if (fsize < 44 || fsize > 32 * 1024 * 1024) return false;
+    f.seekg(0, std::ios::beg);
+    std::vector<uint8_t> buf((size_t)fsize);
+    f.read((char*)buf.data(), fsize);
+    if (!f.good()) return false;
+    if (std::memcmp(buf.data(), "RIFF", 4) != 0 || std::memcmp(buf.data() + 8, "WAVE", 4) != 0) return false;
+
+    auto rd16 = [&](size_t off) -> uint16_t {
+        return (uint16_t)buf[off] | ((uint16_t)buf[off + 1] << 8);
+    };
+    auto rd32 = [&](size_t off) -> uint32_t {
+        return (uint32_t)buf[off] | ((uint32_t)buf[off + 1] << 8) |
+               ((uint32_t)buf[off + 2] << 16) | ((uint32_t)buf[off + 3] << 24);
+    };
+
+    uint16_t audioFmt = 0, channels = 0, bitsPerSample = 0;
+    uint32_t sampleRate = 0;
+    size_t dataOff = 0, dataSize = 0;
+    size_t pos = 12;
+    while (pos + 8 <= buf.size()) {
+        uint32_t csz = rd32(pos + 4);
+        size_t body = pos + 8;
+        if (body + csz > buf.size()) csz = (uint32_t)(buf.size() - body);
+        if (std::memcmp(buf.data() + pos, "fmt ", 4) == 0 && csz >= 16) {
+            audioFmt = rd16(body);
+            channels = rd16(body + 2);
+            sampleRate = rd32(body + 4);
+            bitsPerSample = rd16(body + 14);
+        } else if (std::memcmp(buf.data() + pos, "data", 4) == 0) {
+            dataOff = body;
+            dataSize = csz;
+        }
+        pos = body + csz + (csz & 1u);
+    }
+
+    if ((audioFmt != 1 && audioFmt != 3) || channels == 0 || channels > 8 ||
+        sampleRate < 2000 || sampleRate > 192000 || dataSize == 0) return false;
+    int bytesPerSamp = bitsPerSample / 8;
+    if (audioFmt == 1 && bytesPerSamp != 1 && bytesPerSamp != 2 && bytesPerSamp != 3) return false;
+    if (audioFmt == 3 && bytesPerSamp != 4) return false;
+
+    size_t frameStride = (size_t)channels * (size_t)bytesPerSamp;
+    size_t srcFrames = dataSize / frameStride;
+    if (srcFrames == 0) return false;
+
+    auto readMono = [&](size_t fi) -> double {
+        size_t base = dataOff + fi * frameStride;
+        double acc = 0.0;
+        for (uint16_t ch = 0; ch < channels; ++ch) {
+            size_t o = base + (size_t)ch * (size_t)bytesPerSamp;
+            double v = 0.0;
+            if (audioFmt == 1 && bytesPerSamp == 1) {
+                v = ((int)buf[o] - 128) * 256.0;
+            } else if (audioFmt == 1 && bytesPerSamp == 2) {
+                int16_t s = (int16_t)rd16(o);
+                v = (double)s;
+            } else if (audioFmt == 1 && bytesPerSamp == 3) {
+                int32_t s = (int32_t)((uint32_t)buf[o] | ((uint32_t)buf[o + 1] << 8) | ((uint32_t)buf[o + 2] << 16));
+                if (s & 0x800000) s |= ~0xFFFFFF;
+                v = (double)(s >> 8);
+            } else if (audioFmt == 3 && bytesPerSamp == 4) {
+                float fv = 0.0f;
+                std::memcpy(&fv, buf.data() + o, 4);
+                v = std::clamp((double)fv, -1.0, 1.0) * 32767.0;
+            }
+            acc += v;
+        }
+        return acc / (double)channels;
+    };
+
+    double ratio = (double)sampleRate / (double)AUDIO_RATE;
+    size_t outCount = (size_t)std::floor((double)srcFrames / ratio);
+    if (outCount == 0) return false;
+    if ((int)outCount > maxSamples) outCount = (size_t)maxSamples;
+    out.resize(outCount);
+
+    for (size_t i = 0; i < outCount; ++i) {
+        double srcPos = (double)i * ratio;
+        size_t i0 = (size_t)srcPos;
+        double frac = srcPos - (double)i0;
+        double s0 = readMono(std::min(i0, srcFrames - 1));
+        double s1 = readMono(std::min(i0 + 1, srcFrames - 1));
+        double s = s0 + (s1 - s0) * frac;
+        out[i] = (int16_t)std::clamp((int)std::round(s), -32767, 32767);
+    }
+    return true;
+}
+
+struct AudioVoice {
+    std::vector<int16_t> samples;
+    double pos = 0.0;
+    bool active = false;
+    bool loop = false;
+};
+
+struct AudioEngine {
+    SDL_AudioDeviceID playDev = 0;
+    int playFreq = 48000;
+    int playChannels = 2;
+    SDL_AudioFormat playFormat = AUDIO_S16SYS;
+    AudioVoice bgmVoice;
+    AudioVoice sfxVoices[MAX_SE_SLOTS + 1]; // 0..7 = SE1..SE8, 8 = preview voice
+
+    SDL_AudioDeviceID capDev = 0;
+    int capFreq = 48000;
+    int capChannels = 2;
+    bool recording = false;
+    bool recAutoStopped = false;
+    int recMaxSamples = MAX_SE_SAMPLES;
+    double recAccum = 0.0;
+    double recSum = 0.0;
+    int recSumCount = 0;
+    float recLevel = 0.0f;
+    std::vector<int16_t> recSamples;
+
+    static void playCallback(void* userdata, Uint8* stream, int len) {
+        auto* ae = static_cast<AudioEngine*>(userdata);
+        std::memset(stream, 0, (size_t)len);
+        int ch = std::max(1, ae->playChannels);
+        bool isFloat = (ae->playFormat == AUDIO_F32SYS);
+        int bytesPerSample = isFloat ? 4 : 2;
+        int frames = len / (bytesPerSample * ch);
+        double step = (double)AUDIO_RATE / (double)std::max(8000, ae->playFreq);
+
+        auto mixVoice = [&](AudioVoice& v) -> int {
+            if (!v.active || v.samples.empty()) return 0;
+            size_t n = v.samples.size();
+            size_t idx0 = (size_t)v.pos;
+            if (idx0 >= n) {
+                if (v.loop) {
+                    v.pos = std::fmod(v.pos, (double)n);
+                    idx0 = (size_t)v.pos;
+                } else {
+                    v.active = false;
+                    return 0;
+                }
+            }
+            size_t idx1 = (idx0 + 1 < n) ? (idx0 + 1) : (v.loop ? 0 : idx0);
+            double frac = v.pos - (double)idx0;
+            double s = (double)v.samples[idx0] + ((double)v.samples[idx1] - (double)v.samples[idx0]) * frac;
+            v.pos += step;
+            if (v.pos >= (double)n) {
+                if (v.loop) v.pos -= (double)n;
+                else v.active = false;
+            }
+            return (int)s;
+        };
+
+        if (isFloat) {
+            float* out = reinterpret_cast<float*>(stream);
+            for (int i = 0; i < frames; ++i) {
+                int mix = mixVoice(ae->bgmVoice);
+                for (int k = 0; k < MAX_SE_SLOTS + 1; ++k) mix += mixVoice(ae->sfxVoices[k]);
+                float clamped = (float)std::clamp(mix, -32767, 32767) / 32768.0f;
+                for (int c = 0; c < ch; ++c) out[i * ch + c] = clamped;
+            }
+        } else {
+            int16_t* out = reinterpret_cast<int16_t*>(stream);
+            for (int i = 0; i < frames; ++i) {
+                int mix = mixVoice(ae->bgmVoice);
+                for (int k = 0; k < MAX_SE_SLOTS + 1; ++k) mix += mixVoice(ae->sfxVoices[k]);
+                int16_t clamped = (int16_t)std::clamp(mix, -32767, 32767);
+                for (int c = 0; c < ch; ++c) out[i * ch + c] = clamped;
+            }
+        }
+    }
+
+    static void capCallback(void* userdata, Uint8* stream, int len) {
+        auto* ae = static_cast<AudioEngine*>(userdata);
+        if (!ae->recording) return;
+        const int16_t* in = reinterpret_cast<const int16_t*>(stream);
+        int ch = std::max(1, ae->capChannels);
+        int frames = len / (int)(sizeof(int16_t) * (size_t)ch);
+        double decimation = (double)std::max(8000, ae->capFreq) / (double)AUDIO_RATE;
+        int peak = 0;
+
+        for (int i = 0; i < frames; ++i) {
+            int mono = 0;
+            for (int c = 0; c < ch; ++c) mono += (int)in[i * ch + c];
+            mono /= ch;
+            int absv = mono < 0 ? -mono : mono;
+            if (absv > peak) peak = absv;
+
+            ae->recSum += (double)mono;
+            ae->recSumCount++;
+            ae->recAccum += 1.0;
+            if (ae->recAccum >= decimation) {
+                ae->recAccum -= decimation;
+                int16_t samp = (int16_t)std::clamp((int)std::round(ae->recSum / (double)std::max(1, ae->recSumCount)), -32767, 32767);
+                ae->recSum = 0.0;
+                ae->recSumCount = 0;
+                if ((int)ae->recSamples.size() < ae->recMaxSamples) {
+                    ae->recSamples.push_back(samp);
+                } else {
+                    ae->recording = false;
+                    ae->recAutoStopped = true;
+                    break;
+                }
+            }
+        }
+        // Sensitive sqrt VU meter so quiet built-in mic levels show clearly
+        double norm = std::clamp((double)peak / 8000.0, 0.0, 1.0);
+        ae->recLevel = (float)std::sqrt(norm);
+    }
+
+    bool ensurePlaybackOpen() {
+        if (playDev != 0) return true;
+        if (!(SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO)) {
+            if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) {
+                fprintf(stderr, "audio: SDL_InitSubSystem failed: %s\n", SDL_GetError());
+                return false;
+            }
+        }
+        SDL_AudioSpec want{}, have{};
+        want.freq = 48000;
+        want.format = AUDIO_S16SYS;
+        want.channels = 2;
+        want.samples = 1024;
+        want.callback = playCallback;
+        want.userdata = this;
+        playDev = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
+        if (playDev == 0) {
+            playDev = SDL_OpenAudioDevice(nullptr, 0, &want, &have, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE | SDL_AUDIO_ALLOW_SAMPLES_CHANGE);
+        }
+        if (playDev != 0) {
+            playFreq = have.freq;
+            playChannels = have.channels;
+            playFormat = have.format;
+            SDL_PauseAudioDevice(playDev, 0);
+            fprintf(stderr, "audio: playback opened driver=%s freq=%d ch=%d fmt=0x%x\n",
+                    SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?",
+                    playFreq, playChannels, (unsigned)playFormat);
+            return true;
+        }
+        fprintf(stderr, "audio: SDL_OpenAudioDevice(play) failed: %s\n", SDL_GetError());
+        return false;
+    }
+
+    void initPlayback() {
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (ensurePlaybackOpen()) return;
+            SDL_Delay(80);
+        }
+    }
+
+    void stopAllPlayback() {
+        if (!playDev) return;
+        SDL_LockAudioDevice(playDev);
+        bgmVoice.active = false;
+        for (int k = 0; k < MAX_SE_SLOTS + 1; ++k) sfxVoices[k].active = false;
+        SDL_UnlockAudioDevice(playDev);
+    }
+
+    bool startBgm(const std::vector<int16_t>& samples, bool loop = true) {
+        if (!ensurePlaybackOpen()) return false;
+        SDL_LockAudioDevice(playDev);
+        if (samples.empty()) {
+            bgmVoice.active = false;
+        } else {
+            bgmVoice.samples = samples;
+            bgmVoice.pos = 0.0;
+            bgmVoice.loop = loop;
+            bgmVoice.active = true;
+        }
+        SDL_UnlockAudioDevice(playDev);
+        return true;
+    }
+
+    bool triggerSe(int slotIdx, const std::vector<int16_t>& samples) {
+        if (slotIdx < 0 || slotIdx > MAX_SE_SLOTS || samples.empty()) return false;
+        if (!ensurePlaybackOpen()) return false;
+        SDL_LockAudioDevice(playDev);
+        sfxVoices[slotIdx].samples = samples;
+        sfxVoices[slotIdx].pos = 0.0;
+        sfxVoices[slotIdx].loop = false;
+        sfxVoices[slotIdx].active = true;
+        SDL_UnlockAudioDevice(playDev);
+        return true;
+    }
+
+    static void normalizeRecordedPcm(std::vector<int16_t>& samples) {
+        if (samples.empty()) return;
+        // 1. Remove DC offset
+        double mean = 0.0;
+        for (int16_t s : samples) mean += (double)s;
+        mean /= (double)samples.size();
+        double peak = 0.0;
+        for (int16_t& s : samples) {
+            double v = (double)s - mean;
+            double a = v < 0.0 ? -v : v;
+            if (a > peak) peak = a;
+        }
+        // 2. Auto-gain boost for quiet handheld microphones (up to 24x, target peak 26000)
+        if (peak < 80.0) return;
+        double gain = std::min(24.0, 26000.0 / peak);
+        for (int16_t& s : samples) {
+            double v = ((double)s - mean) * gain;
+            s = (int16_t)std::clamp((int)std::round(v), -32767, 32767);
+        }
+    }
+
+    bool startRecording(int maxSamples) {
+        stopRecording();
+        stopAllPlayback();
+        recSamples.clear();
+        recSamples.reserve((size_t)std::min(maxSamples, AUDIO_RATE * 10));
+        recMaxSamples = maxSamples;
+        recAccum = 0.0;
+        recSum = 0.0;
+        recSumCount = 0;
+        recLevel = 0.0f;
+        recAutoStopped = false;
+
+        SDL_AudioSpec want{}, have{};
+        want.freq = 48000;
+        want.format = AUDIO_S16SYS;
+        want.channels = 2;
+        want.samples = 1024;
+        want.callback = capCallback;
+        want.userdata = this;
+        capDev = SDL_OpenAudioDevice(nullptr, 1, &want, &have, 0);
+        if (capDev == 0) return false;
+        capFreq = have.freq;
+        capChannels = have.channels;
+        recording = true;
+        SDL_PauseAudioDevice(capDev, 0);
+        return true;
+    }
+
+    void stopRecording() {
+        if (capDev != 0) {
+            SDL_LockAudioDevice(capDev);
+            recording = false;
+            SDL_UnlockAudioDevice(capDev);
+            SDL_CloseAudioDevice(capDev);
+            capDev = 0;
+        }
+        recording = false;
+        recLevel = 0.0f;
+    }
+
+    void shutdown() {
+        stopRecording();
+        if (playDev != 0) {
+            SDL_CloseAudioDevice(playDev);
+            playDev = 0;
+        }
+    }
+};
+
 struct Project {
     bool paperDark = false;
     bool modeAnim = false;
     int fpsIdx = 4; // 8 FPS default (index into {1,2,4,6,8,12,15})
     std::vector<uint32_t> customPalette; // indices 5 .. 5+N-1 (max 250)
     std::vector<FrameData> frames;
+    std::vector<uint8_t> frameSeMask;    // per-frame bitmask: bit 0..7 = SE1..SE8
+    AudioTrack bgm;
+    AudioTrack se[MAX_SE_SLOTS];
 
     Project() {
         FrameData blank{};
         blank.fill(0);
         frames.push_back(blank);
+        frameSeMask.push_back(0);
+    }
+
+    bool hasAudio() const {
+        if (!bgm.samples.empty()) return true;
+        for (int k = 0; k < MAX_SE_SLOTS; ++k) if (!se[k].samples.empty()) return true;
+        return false;
+    }
+
+    void syncSeMask() {
+        if (frameSeMask.size() != frames.size()) frameSeMask.resize(frames.size(), 0);
     }
 };
 
@@ -368,7 +813,8 @@ static bool saveProjectFile(const std::string& path, const Project& proj) {
     const char magic[4] = { 'F', 'L', 'P', 'N' };
     f.write(magic, 4);
     uint8_t customCnt = (uint8_t)std::min<size_t>(250, proj.customPalette.size());
-    uint8_t version = (customCnt > 0) ? 2 : 1;
+    bool withAudio = proj.hasAudio();
+    uint8_t version = withAudio ? 3 : ((customCnt > 0) ? 2 : 1);
     uint8_t hdr[4] = {
         version,
         (uint8_t)(proj.paperDark ? 1 : 0),
@@ -383,7 +829,7 @@ static bool saveProjectFile(const std::string& path, const Project& proj) {
     };
     f.write((const char*)dims, sizeof(dims));
 
-    if (version == 2) {
+    if (version == 2 || version == 3) {
         f.write((const char*)&customCnt, 1);
         for (uint8_t ci = 0; ci < customCnt; ++ci) {
             uint32_t c = proj.customPalette[ci];
@@ -415,6 +861,43 @@ static bool saveProjectFile(const std::string& path, const Project& proj) {
         f.write((const char*)&len, sizeof(len));
         f.write((const char*)rle.data(), (std::streamsize)len);
     }
+
+    if (version == 3) {
+        const char audMagic[4] = { 'A', 'U', 'D', '1' };
+        f.write(audMagic, 4);
+        uint16_t sr = (uint16_t)AUDIO_RATE;
+        uint8_t flagsPad[2] = { (uint8_t)MAX_SE_SLOTS, 0 };
+        f.write((const char*)&sr, 2);
+        f.write((const char*)flagsPad, 2);
+        for (size_t fi = 0; fi < dims[0]; ++fi) {
+            uint8_t m = (fi < proj.frameSeMask.size()) ? proj.frameSeMask[fi] : 0;
+            f.write((const char*)&m, 1);
+        }
+        for (int ti = 0; ti < 1 + MAX_SE_SLOTS; ++ti) {
+            const AudioTrack& tr = (ti == 0) ? proj.bgm : proj.se[ti - 1];
+            size_t maxCap = (ti == 0) ? (size_t)MAX_BGM_SAMPLES : (size_t)MAX_SE_SAMPLES;
+            std::vector<int16_t> trimmed;
+            const std::vector<int16_t>* src = &tr.samples;
+            if (src->size() > maxCap) {
+                trimmed.assign(src->begin(), src->begin() + (std::ptrdiff_t)maxCap);
+                src = &trimmed;
+            }
+            std::vector<uint8_t> adpcm;
+            int16_t initPred = 0;
+            uint8_t initIdx = 0;
+            encodeImaAdpcm(*src, adpcm, initPred, initIdx);
+            uint32_t nSamp = (uint32_t)src->size();
+            uint32_t nBytes = (uint32_t)adpcm.size();
+            f.write((const char*)&nSamp, 4);
+            f.write((const char*)&nBytes, 4);
+            if (nBytes > 0) {
+                uint8_t ipPad[2] = { initIdx, 0 };
+                f.write((const char*)&initPred, 2);
+                f.write((const char*)ipPad, 2);
+                f.write((const char*)adpcm.data(), (std::streamsize)nBytes);
+            }
+        }
+    }
     f.flush();
     bool ok = f.good();
     f.close();
@@ -429,6 +912,22 @@ static bool saveProjectFile(const std::string& path, const Project& proj) {
     return true;
 }
 
+static bool projectHasPixels(const Project& proj) {
+    for (const FrameData& fr : proj.frames) {
+        for (uint8_t px : fr) {
+            if (px != 0) return true;
+        }
+    }
+    return false;
+}
+
+static bool saveSafetyBackup(const Project& proj) {
+    if (!projectHasPixels(proj)) return false;
+    bool ok1 = saveProjectFile(AUTOSAVE_PATH, proj);
+    bool ok2 = saveProjectFile(BACKUP_CLEAR_PATH, proj);
+    return ok1 || ok2;
+}
+
 static bool loadProjectFile(const std::string& path, Project& out) {
     std::ifstream f(path, std::ios::binary);
     if (!f.is_open()) return false;
@@ -439,7 +938,7 @@ static bool loadProjectFile(const std::string& path, Project& out) {
 
     uint8_t hdr[4] = {};
     f.read((char*)hdr, 4);
-    if (!f.good() || (hdr[0] != 1 && hdr[0] != 2)) return false;
+    if (!f.good() || (hdr[0] != 1 && hdr[0] != 2 && hdr[0] != 3)) return false;
 
     uint16_t dims[3] = {};
     f.read((char*)dims, sizeof(dims));
@@ -452,8 +951,9 @@ static bool loadProjectFile(const std::string& path, Project& out) {
     p.fpsIdx = std::clamp((int)hdr[2], 0, NUM_FPS - 1);
     p.modeAnim = (hdr[3] != 0);
     p.frames.clear();
+    p.frameSeMask.clear();
 
-    if (hdr[0] == 2) {
+    if (hdr[0] == 2 || hdr[0] == 3) {
         uint8_t customCnt = 0;
         f.read((char*)&customCnt, 1);
         if (!f.good() || customCnt > 250) return false;
@@ -491,6 +991,40 @@ static bool loadProjectFile(const std::string& path, Project& out) {
         p.frames.push_back(fr);
     }
     if (p.frames.empty()) return false;
+    p.frameSeMask.assign(p.frames.size(), 0);
+
+    if (hdr[0] == 3) {
+        char audMagic[4] = {};
+        f.read(audMagic, 4);
+        if (f.good() && std::memcmp(audMagic, "AUD1", 4) == 0) {
+            uint16_t sr = 0;
+            uint8_t flagsPad[2] = {};
+            f.read((char*)&sr, 2);
+            f.read((char*)flagsPad, 2);
+            f.read((char*)p.frameSeMask.data(), (std::streamsize)p.frameSeMask.size());
+            int seCnt = (flagsPad[0] == 0) ? 3 : std::clamp((int)flagsPad[0], 1, MAX_SE_SLOTS);
+            for (int ti = 0; ti < 1 + seCnt && f.good(); ++ti) {
+                AudioTrack& tr = (ti == 0) ? p.bgm : p.se[ti - 1];
+                uint32_t maxCap = (ti == 0) ? (uint32_t)MAX_BGM_SAMPLES : (uint32_t)MAX_SE_SAMPLES;
+                uint32_t nSamp = 0, nBytes = 0;
+                f.read((char*)&nSamp, 4);
+                f.read((char*)&nBytes, 4);
+                if (!f.good()) break;
+                if (nBytes > 0 && nSamp <= maxCap && nBytes <= (maxCap + 1) / 2 + 4) {
+                    int16_t initPred = 0;
+                    uint8_t ipPad[2] = {};
+                    f.read((char*)&initPred, 2);
+                    f.read((char*)ipPad, 2);
+                    std::vector<uint8_t> adpcm(nBytes);
+                    f.read((char*)adpcm.data(), (std::streamsize)nBytes);
+                    if (f.good()) {
+                        decodeImaAdpcm(adpcm, nSamp, initPred, ipPad[0], tr.samples);
+                    }
+                }
+            }
+        }
+    }
+
     out = std::move(p);
     return true;
 }
@@ -973,8 +1507,8 @@ static bool runCurl(const std::vector<std::string>& extraArgs, std::string& outB
         }
         std::vector<std::string> args = {
             "curl", "-sS", "-L", "-f",
-            "--connect-timeout", "4",
-            "--max-time", "12"
+            "--connect-timeout", "5",
+            "--max-time", "45"
         };
         args.insert(args.end(), extraArgs.begin(), extraArgs.end());
         std::vector<char*> argv;
@@ -1112,6 +1646,96 @@ static bool galleryTestHealth(const GalleryConfig& cfg) {
     return runCurl({ cfg.serverUrl + "/api/health" }, body) && trimWhitespace(body) == "ok";
 }
 
+struct SoundSearchItem {
+    int id = 0;
+    std::string name;
+    std::string durationStr;
+    std::string user;
+};
+
+static std::string urlEncodeSimple(const std::string& s) {
+    std::ostringstream o;
+    for (unsigned char c : s) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+            o << (char)c;
+        } else if (c == ' ') {
+            o << "%20";
+        } else {
+            char buf[8];
+            std::snprintf(buf, sizeof(buf), "%%%02X", (unsigned)c);
+            o << buf;
+        }
+    }
+    return o.str();
+}
+
+static bool gallerySearchSounds(const GalleryConfig& cfg, const std::string& query, int maxSec,
+                                std::vector<SoundSearchItem>& out) {
+    out.clear();
+    std::string url = cfg.serverUrl + "/api/sounds/search.tsv?q=" + urlEncodeSimple(query) +
+                      "&max_sec=" + std::to_string(maxSec);
+    std::string body;
+    if (!runCurl({ url }, body)) return false;
+    std::istringstream iss(body);
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (line.empty()) continue;
+        std::vector<std::string> cols;
+        std::stringstream ls(line);
+        std::string item;
+        while (std::getline(ls, item, '\t')) cols.push_back(item);
+        if (cols.size() < 4) continue;
+        try {
+            SoundSearchItem si;
+            si.id = std::stoi(cols[0]);
+            si.name = cols[1];
+            si.durationStr = cols[2];
+            si.user = cols[3];
+            out.push_back(std::move(si));
+        } catch (...) {}
+    }
+    return true;
+}
+
+static bool galleryDownloadSoundWav(const GalleryConfig& cfg, int soundId, int maxSec, std::string& outPath) {
+    outPath = "/tmp/gallery_sfx_" + std::to_string(soundId) + "_" + std::to_string(maxSec) + ".wav";
+    struct stat st{};
+    if (stat(outPath.c_str(), &st) == 0 && st.st_size > 44) return true;
+    std::string tmpPath = outPath + ".tmp";
+    std::string url = cfg.serverUrl + "/api/sounds/" + std::to_string(soundId) + ".wav?max_sec=" + std::to_string(maxSec);
+    std::string dummy;
+    if (!runCurl({ "-o", tmpPath, url }, dummy)) {
+        std::remove(tmpPath.c_str());
+        return false;
+    }
+    if (std::rename(tmpPath.c_str(), outPath.c_str()) != 0) {
+        std::remove(tmpPath.c_str());
+        return false;
+    }
+    return true;
+}
+
+static std::vector<std::string> scanLocalWavs() {
+    std::vector<std::string> files;
+    ensureDir(SOUNDS_DIR);
+    DIR* d = opendir(SOUNDS_DIR);
+    if (!d) return files;
+    while (struct dirent* ent = readdir(d)) {
+        std::string name(ent->d_name);
+        if (name.size() < 5) continue;
+        std::string ext = name.substr(name.size() - 4);
+        for (char& c : ext) c = (char)std::tolower((unsigned char)c);
+        if (ext != ".wav") continue;
+        std::string full = std::string(SOUNDS_DIR) + "/" + name;
+        struct stat st{};
+        if (stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode)) files.push_back(name);
+    }
+    closedir(d);
+    std::sort(files.begin(), files.end());
+    return files;
+}
+
 struct GalleryItem {
     std::string filename;
     std::string fullPath;
@@ -1143,7 +1767,7 @@ static std::vector<GalleryItem> scanProjects() {
             f.read(magic, 4);
             f.read((char*)hdr, 4);
             f.read((char*)dims, sizeof(dims));
-            if (f.good() && std::memcmp(magic, "FLPN", 4) == 0 && (hdr[0] == 1 || hdr[0] == 2)) {
+            if (f.good() && std::memcmp(magic, "FLPN", 4) == 0 && (hdr[0] == 1 || hdr[0] == 2 || hdr[0] == 3)) {
                 gi.modeAnim = (hdr[3] != 0);
                 gi.frameCount = dims[0];
                 items.push_back(gi);
@@ -1320,6 +1944,110 @@ static void drawThemeButton(SDL_Renderer* ren, const UiTheme& th, SDL_Rect r) {
                 }
             }
         }
+    }
+}
+
+// Crisp top-bar pixel icon buttons (kind: 0=Paper,1=Onion,2=Grid,3=Clear/Trash,4=New,5=Load/Folder,6=Save/Floppy,7=Export,8=Sound/Note,9=Online/Globe+Text)
+static void drawTopIconButton(SDL_Renderer* ren, TTF_Font* fontSmall, const UiTheme& th, SDL_Rect r,
+                              int kind, bool active, SDL_Color activeBg = {255, 107, 0, 255}, bool paperDark = false) {
+    drawFlipButton(ren, nullptr, th, r, "", active, true, activeBg);
+    SDL_Color fg = active ? SDL_Color{255, 255, 255, 255} : th.ink;
+    SDL_SetRenderDrawColor(ren, fg.r, fg.g, fg.b, 255);
+    int cx = r.x + r.w / 2;
+    int cy = r.y + r.h / 2;
+
+    if (kind == 0) { // Paper White / Black toggle (half-filled square)
+        SDL_Rect sq{ cx - 8, cy - 8, 16, 16 };
+        SDL_SetRenderDrawColor(ren, paperDark ? 24 : 247, paperDark ? 24 : 245, paperDark ? 30 : 238, 255);
+        SDL_RenderFillRect(ren, &sq);
+        SDL_Rect corner{ cx, cy - 8, 8, 16 };
+        SDL_SetRenderDrawColor(ren, paperDark ? 235 : 28, paperDark ? 232 : 26, paperDark ? 224 : 24, 255);
+        SDL_RenderFillRect(ren, &corner);
+        drawThickBorder(ren, sq, th.border, 2);
+    } else if (kind == 1) { // Onion Skin (two overlapping pages)
+        SDL_Rect back{ cx - 9, cy - 8, 12, 12 };
+        SDL_Rect front{ cx - 3, cy - 3, 12, 12 };
+        SDL_RenderDrawRect(ren, &back);
+        SDL_SetRenderDrawColor(ren, active ? activeBg.r : th.cardBg.r, active ? activeBg.g : th.cardBg.g, active ? activeBg.b : th.cardBg.b, 255);
+        SDL_RenderFillRect(ren, &front);
+        drawThickBorder(ren, front, fg, 2);
+    } else if (kind == 2) { // 3x3 Grid
+        SDL_Rect box{ cx - 8, cy - 8, 17, 17 };
+        SDL_RenderDrawRect(ren, &box);
+        SDL_RenderDrawLine(ren, cx - 2, cy - 8, cx - 2, cy + 8);
+        SDL_RenderDrawLine(ren, cx + 3, cy - 8, cx + 3, cy + 8);
+        SDL_RenderDrawLine(ren, cx - 8, cy - 2, cx + 8, cy - 2);
+        SDL_RenderDrawLine(ren, cx - 8, cy + 3, cx + 8, cy + 3);
+    } else if (kind == 3) { // Clear (Trash can)
+        SDL_Rect lid{ cx - 8, cy - 7, 16, 2 };
+        SDL_Rect hnd{ cx - 3, cy - 9, 6, 2 };
+        SDL_Rect body{ cx - 6, cy - 4, 12, 13 };
+        SDL_RenderFillRect(ren, &lid);
+        SDL_RenderFillRect(ren, &hnd);
+        drawThickBorder(ren, body, fg, 2);
+        SDL_RenderDrawLine(ren, cx - 2, cy - 1, cx - 2, cy + 6);
+        SDL_RenderDrawLine(ren, cx + 2, cy - 1, cx + 2, cy + 6);
+    } else if (kind == 4) { // New (Blank page + plus)
+        SDL_Rect pg{ cx - 7, cy - 9, 14, 18 };
+        drawThickBorder(ren, pg, fg, 2);
+        SDL_Rect hp{ cx - 4, cy - 1, 9, 2 };
+        SDL_Rect vp{ cx - 1, cy - 4, 2, 9 };
+        SDL_RenderFillRect(ren, &hp);
+        SDL_RenderFillRect(ren, &vp);
+    } else if (kind == 5) { // Load (Folder)
+        SDL_Rect tab{ cx - 9, cy - 7, 7, 3 };
+        SDL_Rect fld{ cx - 9, cy - 4, 18, 12 };
+        SDL_RenderFillRect(ren, &tab);
+        drawThickBorder(ren, fld, fg, 2);
+        SDL_Rect inner{ cx - 7, cy - 1, 14, 2 };
+        SDL_RenderFillRect(ren, &inner);
+    } else if (kind == 6) { // Save (Floppy disk)
+        SDL_Rect flp{ cx - 8, cy - 8, 16, 16 };
+        drawThickBorder(ren, flp, fg, 2);
+        SDL_Rect top{ cx - 5, cy - 7, 10, 6 };
+        SDL_RenderFillRect(ren, &top);
+        SDL_Rect bot{ cx - 4, cy + 1, 8, 6 };
+        SDL_RenderDrawRect(ren, &bot);
+    } else if (kind == 7) { // Export (Box + up-right arrow)
+        SDL_Rect tray{ cx - 8, cy - 3, 14, 11 };
+        drawThickBorder(ren, tray, fg, 2);
+        SDL_Rect clr{ cx, cy - 4, 7, 6 };
+        SDL_SetRenderDrawColor(ren, active ? activeBg.r : th.cardBg.r, active ? activeBg.g : th.cardBg.g, active ? activeBg.b : th.cardBg.b, 255);
+        SDL_RenderFillRect(ren, &clr);
+        SDL_SetRenderDrawColor(ren, fg.r, fg.g, fg.b, 255);
+        SDL_RenderDrawLine(ren, cx - 2, cy + 2, cx + 8, cy - 8);
+        SDL_RenderDrawLine(ren, cx - 1, cy + 2, cx + 8, cy - 7);
+        SDL_Rect ah1{ cx + 2, cy - 8, 7, 2 };
+        SDL_Rect ah2{ cx + 7, cy - 8, 2, 7 };
+        SDL_RenderFillRect(ren, &ah1);
+        SDL_RenderFillRect(ren, &ah2);
+    } else if (kind == 8) { // Sound (Beamed eighth note)
+        SDL_Rect n1{ cx - 8, cy + 3, 6, 5 };
+        SDL_Rect n2{ cx + 2, cy + 1, 6, 5 };
+        SDL_RenderFillRect(ren, &n1);
+        SDL_RenderFillRect(ren, &n2);
+        SDL_Rect st1{ cx - 4, cy - 7, 2, 12 };
+        SDL_Rect st2{ cx + 6, cy - 9, 2, 12 };
+        SDL_RenderFillRect(ren, &st1);
+        SDL_RenderFillRect(ren, &st2);
+        SDL_RenderDrawLine(ren, cx - 4, cy - 7, cx + 7, cy - 9);
+        SDL_RenderDrawLine(ren, cx - 4, cy - 6, cx + 7, cy - 8);
+        SDL_RenderDrawLine(ren, cx - 4, cy - 5, cx + 7, cy - 7);
+    } else if (kind == 9) { // Online (Globe icon + "Online" text)
+        int gx = r.x + 18;
+        int gy = cy;
+        for (int dy = -8; dy <= 8; ++dy) {
+            for (int dx = -8; dx <= 8; ++dx) {
+                int d2 = dx * dx + dy * dy;
+                if (d2 >= 45 && d2 <= 68) SDL_RenderDrawPoint(ren, gx + dx, gy + dy);
+            }
+        }
+        SDL_RenderDrawLine(ren, gx - 7, gy, gx + 7, gy);
+        SDL_RenderDrawLine(ren, gx, gy - 7, gx, gy + 7);
+        SDL_Rect ov{ gx - 4, gy - 7, 9, 15 };
+        SDL_RenderDrawRect(ren, &ov);
+        SDL_Rect txtR{ r.x + 30, r.y, r.w - 34, r.h };
+        drawTextCentered(ren, fontSmall, "Online", txtR, fg);
     }
 }
 
@@ -1525,11 +2253,21 @@ int main(int, char**) {
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0"); // crisp nearest-neighbor 2x pixels
 
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) < 0 || TTF_Init() < 0) {
-        fprintf(stderr, "SDL init error: %s\n", SDL_GetError());
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) < 0) {
+        if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) < 0) {
+            fprintf(stderr, "SDL init error: %s\n", SDL_GetError());
+            return 1;
+        }
+    }
+    if (TTF_Init() < 0) {
+        fprintf(stderr, "TTF init error: %s\n", TTF_GetError());
         return 1;
     }
     SDL_ShowCursor(SDL_DISABLE);
+    ensureDir(SOUNDS_DIR);
+
+    AudioEngine audio;
+    audio.initPlayback();
 
     int displays = SDL_GetNumVideoDisplays();
     int topDisplay = 0;
@@ -1605,6 +2343,24 @@ int main(int, char**) {
     bool inOnlineActionMenu = false;
     int onlineActionSel = 0;
     bool inColorMenu = false;
+    bool inSoundMenu = false;
+    int soundView = 0;       // 0 = Track Studio, 1 = Local WAV Picker, 2 = Freesound Online Search
+    int soundTrackSel = 0;   // 0 = BGM, 1 = SE1, 2 = SE2, 3 = SE3
+    std::vector<std::string> localWavs;
+    int wavSel = 0, wavScroll = 0;
+    std::vector<SoundSearchItem> soundResults;
+    int fsSel = 0, fsScroll = 0;
+    std::string fsLastQuery = "boing";
+    std::string fsStatusMsg;
+    enum ConfirmAction {
+        CONFIRM_NONE = 0,
+        CONFIRM_CLEAR_FRAME = 1,
+        CONFIRM_NEW_PROJECT = 2,
+        CONFIRM_DEL_FRAME = 3,
+        CONFIRM_GAL_DELETE = 4,
+        CONFIRM_ONLINE_DELETE = 5
+    };
+    ConfirmAction confirmAction = CONFIRM_NONE;
     bool draggingWheel = false;
     bool draggingVal = false;
     float wheelH = 30.0f;
@@ -1633,7 +2389,7 @@ int main(int, char**) {
     Uint32 onlineLastFrameMs = SDL_GetTicks();
 
     // Touch On-Screen Keyboard (OSK) state
-    enum OskPurpose { OSK_NONE = 0, OSK_TITLE = 1, OSK_NICK = 2, OSK_SERVER = 3 };
+    enum OskPurpose { OSK_NONE = 0, OSK_TITLE = 1, OSK_NICK = 2, OSK_SERVER = 3, OSK_SOUND_SEARCH = 4 };
     OskPurpose oskPurpose = OSK_NONE;
     std::string oskBuffer;
     bool oskUpper = false;
@@ -1722,9 +2478,128 @@ int main(int, char**) {
         wheelTexDirty = true;
     };
 
-    auto openGallery = [&]() {
+    auto getSelectedTrack = [&]() -> AudioTrack& {
+        if (soundTrackSel == 0) return proj.bgm;
+        return proj.se[std::clamp(soundTrackSel - 1, 0, MAX_SE_SLOTS - 1)];
+    };
+    auto getSelectedTrackMaxSamples = [&]() -> int {
+        return (soundTrackSel == 0) ? MAX_BGM_SAMPLES : MAX_SE_SAMPLES;
+    };
+    auto getSelectedTrackMaxSec = [&]() -> int {
+        return (soundTrackSel == 0) ? 30 : 3;
+    };
+    auto getTrackName = [&](int ti) -> std::string {
+        if (ti == 0) return "BGM";
+        return "SE" + std::to_string(ti);
+    };
+    auto formatDuration = [&](size_t nSamples) -> std::string {
+        if (nSamples == 0) return "empty";
+        double sec = (double)nSamples / (double)AUDIO_RATE;
+        char buf[24];
+        std::snprintf(buf, sizeof(buf), "%.1fs", sec);
+        return std::string(buf);
+    };
+
+    auto triggerFrameSeAudio = [&](const Project& pRef, int fIdx) {
+        if (fIdx < 0 || fIdx >= (int)pRef.frameSeMask.size()) return;
+        uint8_t mask = pRef.frameSeMask[fIdx];
+        for (int k = 0; k < MAX_SE_SLOTS; ++k) {
+            if ((mask & (1u << k)) && !pRef.se[k].samples.empty()) {
+                audio.triggerSe(k, pRef.se[k].samples);
+            }
+        }
+    };
+
+    auto startProjectPlayback = [&]() {
+        playing = true;
+        lastPlayStepMs = SDL_GetTicks();
+        audio.stopAllPlayback();
+        if (!proj.bgm.samples.empty()) audio.startBgm(proj.bgm.samples, true);
+        triggerFrameSeAudio(proj, curFrame);
+        canvasDirty = true;
+    };
+
+    auto stopProjectPlayback = [&]() {
         playing = false;
+        audio.stopAllPlayback();
+        canvasDirty = true;
+    };
+
+    auto finishMicRecording = [&]() {
+        audio.stopRecording();
+        if (!audio.recSamples.empty()) {
+            AudioEngine::normalizeRecordedPcm(audio.recSamples);
+            getSelectedTrack().samples = audio.recSamples;
+            audio.triggerSe(MAX_SE_SLOTS, getSelectedTrack().samples); // instant audible confirmation!
+            setToast("Recorded " + getTrackName(soundTrackSel) + " (" + formatDuration(audio.recSamples.size()) + ")");
+        } else {
+            setToast("Recording empty (check mic)");
+        }
+    };
+
+    auto runFreesoundSearch = [&](const std::string& q) {
+        fsLastQuery = q;
+        fsStatusMsg = "Searching Freesound CC0...";
+        soundResults.clear();
+        fsSel = 0;
+        fsScroll = 0;
+        if (gallerySearchSounds(galleryCfg, q, getSelectedTrackMaxSec(), soundResults)) {
+            fsStatusMsg = soundResults.empty() ? ("No CC0 sounds for \"" + q + "\"") : "";
+        } else {
+            fsStatusMsg = "Search failed (check Server / FREESOUND_API_KEY)";
+        }
+        soundView = 2;
+    };
+
+    auto previewSelectedLocalWav = [&]() {
+        if (localWavs.empty()) return;
+        wavSel = std::clamp(wavSel, 0, (int)localWavs.size() - 1);
+        std::string full = std::string(SOUNDS_DIR) + "/" + localWavs[wavSel];
+        std::vector<int16_t> pcm;
+        if (loadWavTo8kMono(full, pcm, getSelectedTrackMaxSamples())) {
+            audio.stopAllPlayback();
+            audio.triggerSe(MAX_SE_SLOTS, pcm);
+            setToast("Playing: " + localWavs[wavSel]);
+        } else {
+            setToast("Unsupported WAV format!");
+        }
+    };
+
+    auto previewSelectedFreesound = [&]() {
+        if (soundResults.empty()) return;
+        fsSel = std::clamp(fsSel, 0, (int)soundResults.size() - 1);
+        const SoundSearchItem& si = soundResults[fsSel];
+        std::string localWav;
+        std::vector<int16_t> pcm;
+        if (galleryDownloadSoundWav(galleryCfg, si.id, getSelectedTrackMaxSec(), localWav) &&
+            loadWavTo8kMono(localWav, pcm, getSelectedTrackMaxSamples())) {
+            audio.stopAllPlayback();
+            audio.triggerSe(MAX_SE_SLOTS, pcm);
+            setToast("Preview: " + si.name);
+        } else {
+            setToast("Preview download failed!");
+        }
+    };
+
+    auto openSoundMenu = [&]() {
+        stopProjectPlayback();
         inColorMenu = false;
+        inGallery = false;
+        inExportMenu = false;
+        inOnline = false;
+        inOnlineSetup = false;
+        inOnlineActionMenu = false;
+        oskPurpose = OSK_NONE;
+        proj.syncSeMask();
+        soundView = 0;
+        inSoundMenu = true;
+        canvasDirty = true;
+    };
+
+    auto openGallery = [&]() {
+        stopProjectPlayback();
+        inColorMenu = false;
+        inSoundMenu = false;
         inExportMenu = false;
         inOnline = false;
         inOnlineSetup = false;
@@ -1738,8 +2613,9 @@ int main(int, char**) {
     };
 
     auto openExportMenu = [&]() {
-        playing = false;
+        stopProjectPlayback();
         inColorMenu = false;
+        inSoundMenu = false;
         inGallery = false;
         inOnline = false;
         inOnlineSetup = false;
@@ -1751,6 +2627,7 @@ int main(int, char**) {
     };
 
     auto refreshOnlinePreview = [&]() {
+        audio.stopAllPlayback();
         onlineHasPreview = false;
         onlinePreviewFrame = 0;
         if (onlinePosts.empty()) { canvasDirty = true; return; }
@@ -1763,6 +2640,8 @@ int main(int, char**) {
             loadProjectFile(cachedPath, onlinePreviewProj)) {
             onlineHasPreview = true;
             onlineLastFrameMs = SDL_GetTicks();
+            if (!onlinePreviewProj.bgm.samples.empty()) audio.startBgm(onlinePreviewProj.bgm.samples, true);
+            triggerFrameSeAudio(onlinePreviewProj, 0);
         }
         canvasDirty = true;
     };
@@ -1784,8 +2663,9 @@ int main(int, char**) {
     };
 
     auto openOnline = [&]() {
-        playing = false;
+        stopProjectPlayback();
         inColorMenu = false;
+        inSoundMenu = false;
         inGallery = false;
         inExportMenu = false;
         inOnlineSetup = false;
@@ -1822,12 +2702,15 @@ int main(int, char**) {
         if (galleryDownloadFlp(galleryCfg, hp.id, cachedPath)) {
             Project loaded;
             if (loadProjectFile(cachedPath, loaded)) {
-                // Clear current working canvas/state and load the Gallery Flipnote directly
+                // Auto-backup current drawing before replacing it with Remix
+                audio.stopAllPlayback();
+                saveSafetyBackup(proj);
                 playing = false;
                 undoStack.clear();
                 redoStack.clear();
                 proj = Project();
                 proj = std::move(loaded);
+                proj.syncSeMask();
                 curFrame = 0;
                 curInk = resolveSwatchToProjectInk(proj, activeSwatch);
                 activeProjectName = "gallery_" + std::to_string(hp.id) + ".flp";
@@ -1862,6 +2745,72 @@ int main(int, char**) {
         else if (idx == 2) doOnlineToggleStar();
     };
 
+    auto executeConfirmAction = [&]() {
+        ConfirmAction act = confirmAction;
+        confirmAction = CONFIRM_NONE;
+        if (act == CONFIRM_CLEAR_FRAME) {
+            bool backedUp = saveSafetyBackup(proj);
+            pushUndo();
+            proj.frames[curFrame].fill(0);
+            canvasDirty = true;
+            setToast(backedUp ? "Cleared frame (auto-backup saved, L1=Undo)" : "Cleared frame (L1 to Undo)");
+        } else if (act == CONFIRM_NEW_PROJECT) {
+            bool backedUp = saveSafetyBackup(proj);
+            bool keepAnim = proj.modeAnim;
+            bool keepDark = proj.paperDark;
+            proj = Project();
+            proj.modeAnim = keepAnim;
+            proj.paperDark = keepDark;
+            curFrame = 0;
+            curInk = resolveSwatchToProjectInk(proj, activeSwatch);
+            playing = false;
+            undoStack.clear();
+            redoStack.clear();
+            activeProjectName = "untitled.flp";
+            canvasDirty = true;
+            setToast(backedUp ? "New canvas (old work backed up!)" : "New blank canvas");
+        } else if (act == CONFIRM_DEL_FRAME) {
+            bool backedUp = saveSafetyBackup(proj);
+            stopProjectPlayback();
+            if (proj.frames.size() <= 1) {
+                pushUndo();
+                proj.frames[0].fill(0);
+                setToast(backedUp ? "Cleared only frame (backup saved)" : "Cleared only frame");
+            } else {
+                proj.frames.erase(proj.frames.begin() + curFrame);
+                if (curFrame < (int)proj.frameSeMask.size()) {
+                    proj.frameSeMask.erase(proj.frameSeMask.begin() + curFrame);
+                }
+                proj.syncSeMask();
+                if (curFrame >= (int)proj.frames.size()) curFrame = (int)proj.frames.size() - 1;
+                undoStack.clear();
+                redoStack.clear();
+                setToast(backedUp ? "Deleted frame (backup saved)" : "Deleted frame");
+            }
+            canvasDirty = true;
+        } else if (act == CONFIRM_GAL_DELETE) {
+            if (!galleryItems.empty() && gallerySel >= 0 && gallerySel < (int)galleryItems.size()) {
+                std::string delName = galleryItems[gallerySel].filename;
+                std::remove(galleryItems[gallerySel].fullPath.c_str());
+                galleryItems = scanProjects();
+                refreshGalleryPreview();
+                setToast("Deleted: " + delName);
+            }
+        } else if (act == CONFIRM_ONLINE_DELETE) {
+            if (!onlinePosts.empty() && onlineSel >= 0 && onlineSel < (int)onlinePosts.size()) {
+                const GalleryPost& hp = onlinePosts[onlineSel];
+                if (hp.isMine) {
+                    if (galleryDeletePost(galleryCfg, hp.id)) {
+                        setToast("Deleted #" + std::to_string(hp.id));
+                        refreshOnlineList(onlineSort);
+                    } else {
+                        setToast("Delete failed");
+                    }
+                }
+            }
+        }
+    };
+
     auto openOsk = [&](OskPurpose purpose, const std::string& initial) {
         oskPurpose = purpose;
         oskBuffer = initial;
@@ -1893,6 +2842,10 @@ int main(int, char**) {
                 galleryCfg.serverUrl = val;
                 saveGalleryConfig(galleryCfg);
                 setToast("Server URL saved");
+            }
+        } else if (p == OSK_SOUND_SEARCH) {
+            if (!val.empty()) {
+                runFreesoundSearch(val);
             }
         }
     };
@@ -1931,18 +2884,50 @@ int main(int, char**) {
     // Layout rects on Bottom Screen (640x480)
     const SDL_Rect canvasRect{ 64, 48, 512, 384 };
 
-    // Top bar
-    const SDL_Rect btnModePaint{ 6, 6, 58, 34 };
-    const SDL_Rect btnModeAnim{ 68, 6, 54, 34 };
-    const SDL_Rect btnPaper{ 126, 6, 52, 34 };
-    const SDL_Rect btnOnionOrGrid{ 182, 6, 64, 34 };
-    const SDL_Rect btnClear{ 250, 6, 48, 34 };
-    const SDL_Rect btnNew{ 302, 6, 50, 34 };
-    const SDL_Rect btnLoad{ 356, 6, 56, 34 };
-    const SDL_Rect btnSave{ 416, 6, 56, 34 };
-    const SDL_Rect btnExp{ 476, 6, 52, 34 };
-    const SDL_Rect btnOnline{ 532, 6, 64, 34 };
-    const SDL_Rect btnTheme{ 600, 6, 34, 34 };
+    // Top bar (clean 3-group icon layout across 640px with breathing room)
+    // Group 1: Mode & Canvas (x=6..194)
+    const SDL_Rect btnModePaint{ 6, 6, 52, 34 };
+    const SDL_Rect btnModeAnim{ 62, 6, 48, 34 };
+    const SDL_Rect btnPaper{ 118, 6, 36, 34 };
+    const SDL_Rect btnOnionOrGrid{ 158, 6, 36, 34 };
+    // Group 2: Edit & File icons (x=210..406)
+    const SDL_Rect btnClear{ 210, 6, 36, 34 };
+    const SDL_Rect btnNew{ 250, 6, 36, 34 };
+    const SDL_Rect btnLoad{ 290, 6, 36, 34 };
+    const SDL_Rect btnSave{ 330, 6, 36, 34 };
+    const SDL_Rect btnExp{ 370, 6, 36, 34 };
+    // Group 3: Sound, Online Gallery, Theme (x=422..634)
+    const SDL_Rect btnSound{ 422, 6, 44, 34 };
+    const SDL_Rect btnOnline{ 472, 6, 118, 34 };
+    const SDL_Rect btnTheme{ 596, 6, 38, 34 };
+
+    // Sound Studio buttons (1 BGM + 8 SE slots: SE1..SE8)
+    const SDL_Rect btnSndBack{ 10, 6, 66, 32 };
+    const SDL_Rect btnSndPlay{ 82, 6, 74, 32 };
+    const SDL_Rect btnSndBgm{ 166, 6, 138, 32 };
+    const SDL_Rect btnSndSeTabs[MAX_SE_SLOTS] = {
+        { 10, 44, 74, 30 }, { 88, 44, 74, 30 }, { 166, 44, 74, 30 }, { 244, 44, 74, 30 },
+        { 322, 44, 74, 30 }, { 400, 44, 74, 30 }, { 478, 44, 74, 30 }, { 556, 44, 74, 30 }
+    };
+    const SDL_Rect btnSndRec{ 22, 182, 134, 46 };
+    const SDL_Rect btnSndTest{ 164, 182, 104, 46 };
+    const SDL_Rect btnSndWav{ 276, 182, 114, 46 };
+    const SDL_Rect btnSndFreesound{ 398, 182, 136, 46 };
+    const SDL_Rect btnSndClear{ 542, 182, 76, 46 };
+    const SDL_Rect btnSndFrPrev{ 82, 264, 40, 34 };
+    const SDL_Rect rectSndFrInfo{ 128, 264, 96, 34 };
+    const SDL_Rect btnSndFrNext{ 230, 264, 40, 34 };
+    const SDL_Rect btnSndPin[MAX_SE_SLOTS] = {
+        { 22, 306, 71, 40 }, { 97, 306, 71, 40 }, { 172, 306, 71, 40 }, { 247, 306, 71, 40 },
+        { 322, 306, 71, 40 }, { 397, 306, 71, 40 }, { 472, 306, 71, 40 }, { 547, 306, 71, 40 }
+    };
+    // Sound sub-picker (WAV / Freesound) top buttons
+    const SDL_Rect btnSndSubBack{ 10, 8, 74, 34 };
+    const SDL_Rect btnSndSubSearch{ 90, 8, 92, 34 };
+    const SDL_Rect btnSndSubTest{ 188, 8, 104, 34 };
+    const SDL_Rect btnSndSubImport{ 298, 8, 164, 34 };
+    const SDL_Rect btnSndSubUp{ 474, 8, 74, 34 };
+    const SDL_Rect btnSndSubDn{ 554, 8, 76, 34 };
 
     // Online Gallery screen buttons
     const SDL_Rect btnGalOnBack{ 10, 8, 68, 34 };
@@ -2085,6 +3070,21 @@ int main(int, char**) {
     auto handlePointerDown = [&](int tx, int ty) {
         SDL_Point p{ tx, ty };
 
+        // Confirmation dialog intercepts all taps when active
+        if (confirmAction != CONFIRM_NONE) {
+            const SDL_Rect dlgR{ 74, 122, 492, 236 };
+            const SDL_Rect btnConfCancel{ 102, 294, 206, 46 };
+            const SDL_Rect btnConfYes{ 332, 294, 206, 46 };
+            if (SDL_PointInRect(&p, &btnConfYes)) {
+                executeConfirmAction();
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnConfCancel) || !SDL_PointInRect(&p, &dlgR)) {
+                confirmAction = CONFIRM_NONE;
+            }
+            return;
+        }
+
         // Touch On-Screen Keyboard (OSK) modal takes priority
         if (oskPurpose != OSK_NONE) {
             static const char* ROWS_LO[4] = {
@@ -2146,6 +3146,211 @@ int main(int, char**) {
             return;
         }
 
+        if (inSoundMenu) {
+            if (soundView == 1) {
+                // Local SD sounds/*.wav picker
+                if (SDL_PointInRect(&p, &btnSndSubBack)) { audio.stopAllPlayback(); soundView = 0; return; }
+                if (SDL_PointInRect(&p, &btnSndSubUp)) {
+                    if (!localWavs.empty()) {
+                        wavSel = std::clamp(wavSel - 1, 0, (int)localWavs.size() - 1);
+                        if (wavSel < wavScroll) wavScroll = wavSel;
+                    }
+                    return;
+                }
+                if (SDL_PointInRect(&p, &btnSndSubDn)) {
+                    if (!localWavs.empty()) {
+                        wavSel = std::clamp(wavSel + 1, 0, (int)localWavs.size() - 1);
+                        if (wavSel >= wavScroll + 5) wavScroll = wavSel - 4;
+                    }
+                    return;
+                }
+                if (!localWavs.empty()) {
+                    std::string full = std::string(SOUNDS_DIR) + "/" + localWavs[wavSel];
+                    if (SDL_PointInRect(&p, &btnSndSubTest)) {
+                        previewSelectedLocalWav();
+                        return;
+                    }
+                    if (SDL_PointInRect(&p, &btnSndSubImport)) {
+                        std::vector<int16_t> pcm;
+                        if (loadWavTo8kMono(full, pcm, getSelectedTrackMaxSamples())) {
+                            getSelectedTrack().samples = std::move(pcm);
+                            audio.stopAllPlayback();
+                            audio.triggerSe(MAX_SE_SLOTS, getSelectedTrack().samples);
+                            setToast("Loaded " + localWavs[wavSel] + " -> " + getTrackName(soundTrackSel));
+                            soundView = 0;
+                        } else {
+                            setToast("Failed to import WAV!");
+                        }
+                        return;
+                    }
+                }
+                for (int r = 0; r < 5; ++r) {
+                    SDL_Rect rowR{ 16, 62 + r * 72, 608, 64 };
+                    int idx = wavScroll + r;
+                    if (idx < (int)localWavs.size() && SDL_PointInRect(&p, &rowR)) {
+                        wavSel = idx;
+                        return;
+                    }
+                }
+                return;
+            }
+
+            if (soundView == 2) {
+                // Online Freesound CC0 results browser
+                if (SDL_PointInRect(&p, &btnSndSubBack)) { audio.stopAllPlayback(); soundView = 0; return; }
+                if (SDL_PointInRect(&p, &btnSndSubSearch)) { openOsk(OSK_SOUND_SEARCH, fsLastQuery); return; }
+                if (SDL_PointInRect(&p, &btnSndSubUp)) {
+                    if (!soundResults.empty()) {
+                        fsSel = std::clamp(fsSel - 1, 0, (int)soundResults.size() - 1);
+                        if (fsSel < fsScroll) fsScroll = fsSel;
+                    }
+                    return;
+                }
+                if (SDL_PointInRect(&p, &btnSndSubDn)) {
+                    if (!soundResults.empty()) {
+                        fsSel = std::clamp(fsSel + 1, 0, (int)soundResults.size() - 1);
+                        if (fsSel >= fsScroll + 5) fsScroll = fsSel - 4;
+                    }
+                    return;
+                }
+                if (!soundResults.empty()) {
+                    const SoundSearchItem& si = soundResults[fsSel];
+                    if (SDL_PointInRect(&p, &btnSndSubTest)) {
+                        previewSelectedFreesound();
+                        return;
+                    }
+                    if (SDL_PointInRect(&p, &btnSndSubImport)) {
+                        std::string localWav;
+                        std::vector<int16_t> pcm;
+                        if (galleryDownloadSoundWav(galleryCfg, si.id, getSelectedTrackMaxSec(), localWav) &&
+                            loadWavTo8kMono(localWav, pcm, getSelectedTrackMaxSamples())) {
+                            getSelectedTrack().samples = std::move(pcm);
+                            audio.stopAllPlayback();
+                            audio.triggerSe(MAX_SE_SLOTS, getSelectedTrack().samples);
+                            setToast("Imported -> " + getTrackName(soundTrackSel) + " (" + formatDuration(getSelectedTrack().samples.size()) + ")");
+                            soundView = 0;
+                        } else {
+                            setToast("Import failed!");
+                        }
+                        return;
+                    }
+                }
+                for (int r = 0; r < 5; ++r) {
+                    SDL_Rect rowR{ 16, 62 + r * 72, 608, 64 };
+                    int idx = fsScroll + r;
+                    if (idx < (int)soundResults.size() && SDL_PointInRect(&p, &rowR)) {
+                        fsSel = idx;
+                        return;
+                    }
+                }
+                return;
+            }
+
+            // Main Sound Studio (soundView == 0)
+            if (SDL_PointInRect(&p, &btnSndBack)) {
+                if (audio.recording) finishMicRecording();
+                stopProjectPlayback();
+                inSoundMenu = false;
+                canvasDirty = true;
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnSndPlay)) {
+                if (audio.recording) finishMicRecording();
+                if (playing) stopProjectPlayback();
+                else startProjectPlayback();
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnSndBgm)) {
+                if (audio.recording) finishMicRecording();
+                soundTrackSel = 0;
+                return;
+            }
+            for (int i = 0; i < MAX_SE_SLOTS; ++i) {
+                if (SDL_PointInRect(&p, &btnSndSeTabs[i])) {
+                    if (audio.recording) finishMicRecording();
+                    soundTrackSel = i + 1;
+                    return;
+                }
+            }
+            if (SDL_PointInRect(&p, &btnSndRec)) {
+                stopProjectPlayback();
+                if (audio.recording) {
+                    finishMicRecording();
+                } else {
+                    if (audio.startRecording(getSelectedTrackMaxSamples())) {
+                        setToast("Recording " + getTrackName(soundTrackSel) + "... tap Stop when done");
+                    } else {
+                        setToast("Mic open failed!");
+                    }
+                }
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnSndTest)) {
+                if (audio.recording) finishMicRecording();
+                stopProjectPlayback();
+                const auto& smp = getSelectedTrack().samples;
+                if (!smp.empty()) {
+                    if (audio.triggerSe(MAX_SE_SLOTS, smp)) setToast("Playing " + getTrackName(soundTrackSel));
+                    else setToast("Audio speaker error! Check /tmp/rgds-flipnote.log");
+                } else {
+                    setToast(getTrackName(soundTrackSel) + " is empty");
+                }
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnSndWav)) {
+                if (audio.recording) finishMicRecording();
+                stopProjectPlayback();
+                localWavs = scanLocalWavs();
+                wavSel = 0;
+                wavScroll = 0;
+                soundView = 1;
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnSndFreesound)) {
+                if (audio.recording) finishMicRecording();
+                stopProjectPlayback();
+                openOsk(OSK_SOUND_SEARCH, fsLastQuery);
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnSndClear)) {
+                if (audio.recording) audio.stopRecording();
+                stopProjectPlayback();
+                getSelectedTrack().samples.clear();
+                setToast("Cleared " + getTrackName(soundTrackSel));
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnSndFrPrev)) {
+                stopProjectPlayback();
+                curFrame = (curFrame - 1 + (int)proj.frames.size()) % (int)proj.frames.size();
+                canvasDirty = true;
+                return;
+            }
+            if (SDL_PointInRect(&p, &btnSndFrNext)) {
+                stopProjectPlayback();
+                curFrame = (curFrame + 1) % (int)proj.frames.size();
+                canvasDirty = true;
+                return;
+            }
+            for (int k = 0; k < MAX_SE_SLOTS; ++k) {
+                if (SDL_PointInRect(&p, &btnSndPin[k])) {
+                    proj.syncSeMask();
+                    uint8_t bit = (uint8_t)(1u << k);
+                    if (playing) {
+                        proj.frameSeMask[curFrame] |= bit;
+                        if (!proj.se[k].samples.empty()) audio.triggerSe(k, proj.se[k].samples);
+                        setToast("Stamped SE" + std::to_string(k + 1) + " on Frame " + std::to_string(curFrame + 1));
+                    } else {
+                        proj.frameSeMask[curFrame] ^= bit;
+                        if ((proj.frameSeMask[curFrame] & bit) && !proj.se[k].samples.empty()) {
+                            audio.triggerSe(k, proj.se[k].samples);
+                        }
+                    }
+                    return;
+                }
+            }
+            return;
+        }
+
         if (inOnline) {
             if (inOnlineActionMenu) {
                 const SDL_Rect modalR{ 70, 56, 500, 368 };
@@ -2164,7 +3369,7 @@ int main(int, char**) {
                 return;
             }
 
-            if (SDL_PointInRect(&p, &btnGalOnBack)) { inOnline = false; canvasDirty = true; return; }
+            if (SDL_PointInRect(&p, &btnGalOnBack)) { audio.stopAllPlayback(); inOnline = false; canvasDirty = true; return; }
             if (SDL_PointInRect(&p, &btnGalOnNew)) { refreshOnlineList("new"); return; }
             if (SDL_PointInRect(&p, &btnGalOnTop)) { refreshOnlineList("top"); return; }
             if (SDL_PointInRect(&p, &btnGalOnMine)) { refreshOnlineList("mine"); return; }
@@ -2196,12 +3401,7 @@ int main(int, char**) {
                     return;
                 }
                 if (SDL_PointInRect(&p, &btnGalOnDel) && hp.isMine) {
-                    if (galleryDeletePost(galleryCfg, hp.id)) {
-                        setToast("Deleted #" + std::to_string(hp.id));
-                        refreshOnlineList(onlineSort);
-                    } else {
-                        setToast("Delete failed");
-                    }
+                    confirmAction = CONFIRM_ONLINE_DELETE;
                     return;
                 }
             }
@@ -2273,11 +3473,7 @@ int main(int, char**) {
                 return;
             }
             if (SDL_PointInRect(&p, &btnGalDel) && !galleryItems.empty()) {
-                std::string delName = galleryItems[gallerySel].filename;
-                std::remove(galleryItems[gallerySel].fullPath.c_str());
-                galleryItems = scanProjects();
-                refreshGalleryPreview();
-                setToast("Deleted: " + delName);
+                confirmAction = CONFIRM_GAL_DELETE;
                 return;
             }
             for (int r = 0; r < 6; ++r) {
@@ -2446,32 +3642,19 @@ int main(int, char**) {
             return;
         }
         if (SDL_PointInRect(&p, &btnClear)) {
-            pushUndo();
-            proj.frames[curFrame].fill(0);
-            canvasDirty = true;
-            setToast("Cleared frame (L1 to Undo)");
+            playing = false;
+            confirmAction = CONFIRM_CLEAR_FRAME;
             return;
         }
         if (SDL_PointInRect(&p, &btnNew)) {
-            saveProjectFile(AUTOSAVE_PATH, proj);
-            bool keepAnim = proj.modeAnim;
-            bool keepDark = proj.paperDark;
-            proj = Project();
-            proj.modeAnim = keepAnim;
-            proj.paperDark = keepDark;
-            curFrame = 0;
-            curInk = resolveSwatchToProjectInk(proj, activeSwatch);
             playing = false;
-            undoStack.clear();
-            redoStack.clear();
-            activeProjectName = "untitled.flp";
-            canvasDirty = true;
-            setToast("New blank canvas");
+            confirmAction = CONFIRM_NEW_PROJECT;
             return;
         }
         if (SDL_PointInRect(&p, &btnLoad)) { openGallery(); return; }
         if (SDL_PointInRect(&p, &btnSave)) { doSaveProject(); return; }
         if (SDL_PointInRect(&p, &btnExp)) { openExportMenu(); return; }
+        if (SDL_PointInRect(&p, &btnSound)) { openSoundMenu(); return; }
         if (SDL_PointInRect(&p, &btnOnline)) { openOnline(); return; }
         if (SDL_PointInRect(&p, &btnTheme)) {
             galleryCfg.darkMode = !galleryCfg.darkMode;
@@ -2520,9 +3703,8 @@ int main(int, char**) {
         // Bottom bar
         if (proj.modeAnim) {
             if (SDL_PointInRect(&p, &btnPlay)) {
-                playing = !playing;
-                lastPlayStepMs = SDL_GetTicks();
-                canvasDirty = true;
+                if (playing) stopProjectPlayback();
+                else startProjectPlayback();
                 return;
             }
             if (SDL_PointInRect(&p, &btnFpsDec)) {
@@ -2565,6 +3747,8 @@ int main(int, char**) {
                 FrameData blank{};
                 blank.fill(0);
                 proj.frames.insert(proj.frames.begin() + curFrame + 1, blank);
+                proj.syncSeMask();
+                proj.frameSeMask.insert(proj.frameSeMask.begin() + curFrame + 1, 0);
                 curFrame++;
                 undoStack.clear();
                 redoStack.clear();
@@ -2577,6 +3761,8 @@ int main(int, char**) {
                 if ((int)proj.frames.size() >= MAX_FRAMES) { setToast("Max 99 frames!"); return; }
                 FrameData copy = proj.frames[curFrame];
                 proj.frames.insert(proj.frames.begin() + curFrame + 1, copy);
+                proj.syncSeMask();
+                proj.frameSeMask.insert(proj.frameSeMask.begin() + curFrame + 1, 0);
                 curFrame++;
                 undoStack.clear();
                 redoStack.clear();
@@ -2586,18 +3772,7 @@ int main(int, char**) {
             }
             if (SDL_PointInRect(&p, &btnDelFr)) {
                 playing = false;
-                if (proj.frames.size() <= 1) {
-                    pushUndo();
-                    proj.frames[0].fill(0);
-                    setToast("Cleared only frame");
-                } else {
-                    proj.frames.erase(proj.frames.begin() + curFrame);
-                    if (curFrame >= (int)proj.frames.size()) curFrame = (int)proj.frames.size() - 1;
-                    undoStack.clear();
-                    redoStack.clear();
-                    setToast("Deleted frame");
-                }
-                canvasDirty = true;
+                confirmAction = CONFIRM_DEL_FRAME;
                 return;
             }
         } else {
@@ -2683,14 +3858,28 @@ int main(int, char**) {
                         break;
                     // RG DS Plus uses Nintendo layout: physical B (South) == SDL_CONTROLLER_BUTTON_A
                     case SDL_CONTROLLER_BUTTON_A:
-                        if (oskPurpose != OSK_NONE) {
+                        if (confirmAction != CONFIRM_NONE) {
+                            confirmAction = CONFIRM_NONE;
+                        } else if (oskPurpose != OSK_NONE) {
                             oskPurpose = OSK_NONE;
+                        } else if (inSoundMenu) {
+                            if (audio.recording) {
+                                finishMicRecording();
+                            } else if (soundView != 0) {
+                                audio.stopAllPlayback();
+                                soundView = 0;
+                            } else {
+                                stopProjectPlayback();
+                                inSoundMenu = false;
+                                canvasDirty = true;
+                            }
                         } else if (inOnlineSetup) {
                             inOnlineSetup = false;
                             refreshOnlineList(onlineSort);
                         } else if (inOnlineActionMenu) {
                             inOnlineActionMenu = false;
                         } else if (inOnline) {
+                            audio.stopAllPlayback();
                             inOnline = false;
                             canvasDirty = true;
                         } else if (inExportMenu) {
@@ -2737,8 +3926,18 @@ int main(int, char**) {
                         break;
                     // RG DS Plus uses Nintendo layout: physical A (East) == SDL_CONTROLLER_BUTTON_B
                     case SDL_CONTROLLER_BUTTON_B:
-                        if (oskPurpose != OSK_NONE) {
+                        if (confirmAction != CONFIRM_NONE) {
+                            executeConfirmAction();
+                        } else if (oskPurpose != OSK_NONE) {
                             commitOsk();
+                        } else if (inSoundMenu && soundView == 0) {
+                            if (audio.recording) finishMicRecording();
+                            else if (playing) stopProjectPlayback();
+                            else startProjectPlayback();
+                        } else if (inSoundMenu && soundView == 1) {
+                            previewSelectedLocalWav();
+                        } else if (inSoundMenu && soundView == 2) {
+                            previewSelectedFreesound();
                         } else if (inOnline && inOnlineActionMenu && !onlinePosts.empty()) {
                             runOnlineAction(onlineActionSel);
                         } else if (inOnline && !inOnlineSetup && !onlinePosts.empty()) {
@@ -2763,10 +3962,9 @@ int main(int, char**) {
                                     setToast("Loaded: " + activeProjectName);
                                 }
                             }
-                        } else if (!inOnline && proj.modeAnim) {
-                            playing = !playing;
-                            lastPlayStepMs = SDL_GetTicks();
-                            canvasDirty = true;
+                        } else if (!inOnline && !inSoundMenu && proj.modeAnim) {
+                            if (playing) stopProjectPlayback();
+                            else startProjectPlayback();
                         }
                         break;
                     case SDL_CONTROLLER_BUTTON_BACK:
@@ -2811,6 +4009,12 @@ int main(int, char**) {
                         } else if (inOnline && !inOnlineSetup && oskPurpose == OSK_NONE) {
                             onlineSel--;
                             refreshOnlinePreview();
+                        } else if (inSoundMenu && soundView == 1 && !localWavs.empty()) {
+                            wavSel = std::clamp(wavSel - 1, 0, (int)localWavs.size() - 1);
+                            if (wavSel < wavScroll) wavScroll = wavSel;
+                        } else if (inSoundMenu && soundView == 2 && !soundResults.empty()) {
+                            fsSel = std::clamp(fsSel - 1, 0, (int)soundResults.size() - 1);
+                            if (fsSel < fsScroll) fsScroll = fsSel;
                         } else if (inExportMenu) {
                             exportSel = (exportSel + 3) % 4;
                         } else if (inColorMenu) {
@@ -2831,6 +4035,12 @@ int main(int, char**) {
                         } else if (inOnline && !inOnlineSetup && oskPurpose == OSK_NONE) {
                             onlineSel++;
                             refreshOnlinePreview();
+                        } else if (inSoundMenu && soundView == 1 && !localWavs.empty()) {
+                            wavSel = std::clamp(wavSel + 1, 0, (int)localWavs.size() - 1);
+                            if (wavSel >= wavScroll + 5) wavScroll = wavSel - 4;
+                        } else if (inSoundMenu && soundView == 2 && !soundResults.empty()) {
+                            fsSel = std::clamp(fsSel + 1, 0, (int)soundResults.size() - 1);
+                            if (fsSel >= fsScroll + 5) fsScroll = fsSel - 4;
                         } else if (inExportMenu) {
                             exportSel = (exportSel + 1) % 4;
                         } else if (inColorMenu) {
@@ -2875,18 +4085,24 @@ int main(int, char**) {
         }
 
         Uint32 now = SDL_GetTicks();
+        if (audio.recAutoStopped) {
+            audio.recAutoStopped = false;
+            finishMicRecording();
+        }
         if (inOnline && onlineHasPreview && onlinePreviewProj.frames.size() > 1) {
             Uint32 stepMs = (Uint32)(1000 / FPS_OPTIONS[onlinePreviewProj.fpsIdx]);
             if (now - onlineLastFrameMs >= stepMs) {
                 onlineLastFrameMs = now;
                 onlinePreviewFrame = (onlinePreviewFrame + 1) % (int)onlinePreviewProj.frames.size();
+                triggerFrameSeAudio(onlinePreviewProj, onlinePreviewFrame);
                 canvasDirty = true;
             }
-        } else if (playing && proj.modeAnim && proj.frames.size() > 1 && !inGallery && !inExportMenu && !inOnline) {
+        } else if (playing && (proj.modeAnim || inSoundMenu) && proj.frames.size() > 1 && !inGallery && !inExportMenu && !inOnline) {
             Uint32 stepMs = (Uint32)(1000 / FPS_OPTIONS[proj.fpsIdx]);
             if (now - lastPlayStepMs >= stepMs) {
                 lastPlayStepMs = now;
                 curFrame = (curFrame + 1) % (int)proj.frames.size();
+                triggerFrameSeAudio(proj, curFrame);
                 canvasDirty = true;
             }
         }
@@ -2952,6 +4168,8 @@ int main(int, char**) {
             } else {
                 sMode << "ONLINE GALLERY";
             }
+        } else if (inSoundMenu) {
+            sMode << "SOUND STUDIO" << (audio.recording ? " [REC]" : "");
         } else if (inExportMenu) {
             sMode << "EXPORT FORMAT";
         } else if (inGallery) {
@@ -3004,7 +4222,13 @@ int main(int, char**) {
         }
 
         // Bottom status / toast bar on top screen
-        if (now < toastUntilMs && !toastText.empty()) {
+        if (confirmAction != CONFIRM_NONE) {
+            SDL_Rect tPill{ 16, 449, 608, 26 };
+            SDL_SetRenderDrawColor(topRen, 220, 44, 44, 255);
+            SDL_RenderFillRect(topRen, &tPill);
+            drawThickBorder(topRen, tPill, darkEdge, 2);
+            drawTextCentered(topRen, fontSmall, "Confirm action?   |   A / Tap Yes: Confirm   |   B: Cancel", tPill, white);
+        } else if (now < toastUntilMs && !toastText.empty()) {
             SDL_Rect tPill{ 16, 449, 608, 26 };
             SDL_SetRenderDrawColor(topRen, orange.r, orange.g, orange.b, 255);
             SDL_RenderFillRect(topRen, &tPill);
@@ -3028,7 +4252,9 @@ int main(int, char**) {
 
             if (oskPurpose != OSK_NONE) {
                 const char* oskHdr = (oskPurpose == OSK_TITLE) ? "Enter Flipnote Title (Upload)"
-                    : ((oskPurpose == OSK_NICK) ? "Enter Your Nickname" : "Enter Gallery Server URL");
+                    : ((oskPurpose == OSK_NICK) ? "Enter Your Nickname"
+                    : ((oskPurpose == OSK_SERVER) ? "Enter Gallery Server URL"
+                    : "Search Freesound CC0 (e.g. boing, boom, cat)"));
                 drawText(botRen, fontBig, oskHdr, 20, 14, th.ink);
 
                 SDL_Rect inpBox{ 16, 52, 608, 56 };
@@ -3060,8 +4286,202 @@ int main(int, char**) {
                 drawFlipButton(botRen, fontMed, th, { 114, 372, 174, 48 }, "Space", false, oskPurpose != OSK_SERVER);
                 drawFlipButton(botRen, fontMed, th, { 294, 372, 102, 48 }, "Del", false);
                 drawFlipButton(botRen, fontMed, th, { 402, 372, 106, 48 }, "Cancel", false);
-                drawFlipButton(botRen, fontMed, th, { 514, 372, 110, 48 }, oskPurpose == OSK_TITLE ? "Send!" : "OK", true, true, green);
+                drawFlipButton(botRen, fontMed, th, { 514, 372, 110, 48 },
+                               oskPurpose == OSK_TITLE ? "Send!" : (oskPurpose == OSK_SOUND_SEARCH ? "Search" : "OK"),
+                               true, true, green);
                 drawText(botRen, fontSmall, "Tap keys to type  |  A: Confirm  |  B: Cancel", 20, 444, th.muted);
+            } else if (inSoundMenu) {
+                SDL_Color recRed{ 228, 38, 46, 255 };
+                if (soundView == 1) {
+                    drawFlipButton(botRen, fontSmall, th, btnSndSubBack, "Back", false);
+                    drawText(botRen, fontMed, "SD WAV (" + getTrackName(soundTrackSel) + ")", 92, 16, th.ink);
+                    bool hasW = !localWavs.empty();
+                    drawFlipButton(botRen, fontSmall, th, btnSndSubTest, "Test (A)", false, hasW);
+                    drawFlipButton(botRen, fontSmall, th, btnSndSubImport, "Import -> " + getTrackName(soundTrackSel), hasW, hasW, green);
+                    drawFlipButton(botRen, fontSmall, th, btnSndSubUp, "Up", false, hasW);
+                    drawFlipButton(botRen, fontSmall, th, btnSndSubDn, "Down", false, hasW);
+
+                    if (localWavs.empty()) {
+                        SDL_Rect eCard{ 24, 130, 592, 170 };
+                        SDL_SetRenderDrawColor(botRen, th.cardBg.r, th.cardBg.g, th.cardBg.b, 255);
+                        SDL_RenderFillRect(botRen, &eCard);
+                        drawThickBorder(botRen, eCard, th.border, 2);
+                        drawText(botRen, fontBig, "No .wav files found", 44, 162, orange);
+                        drawText(botRen, fontSmall, "Copy .wav files (8/16/24-bit PCM, mono/stereo) to:", 44, 204, th.ink);
+                        drawText(botRen, fontSmall, "/data/store/apps/rgds-flipnote/sounds/", 44, 232, galleryBlue);
+                        drawText(botRen, fontSmall, "Or use Freesound / Rec Mic directly without a PC!", 44, 264, th.muted);
+                    } else {
+                        for (int r = 0; r < 5; ++r) {
+                            int idx = wavScroll + r;
+                            if (idx >= (int)localWavs.size()) break;
+                            bool sel = (idx == wavSel);
+                            SDL_Rect rowR{ 16, 62 + r * 72, 608, 64 };
+                            SDL_Color rBg = sel ? th.cardSelBg : th.cardBg;
+                            SDL_SetRenderDrawColor(botRen, rBg.r, rBg.g, rBg.b, 255);
+                            SDL_RenderFillRect(botRen, &rowR);
+                            drawThickBorder(botRen, rowR, sel ? orange : th.border, sel ? 3 : 2);
+                            drawText(botRen, fontMed, localWavs[idx], rowR.x + 16, rowR.y + 12, th.ink);
+                            drawText(botRen, fontSmall, "sounds/" + localWavs[idx], rowR.x + 16, rowR.y + 38, th.muted);
+                        }
+                    }
+                    drawText(botRen, fontSmall, "D-Pad/Tap: select  |  A / Test: preview  |  Import to load", 16, 448, th.muted);
+                } else if (soundView == 2) {
+                    drawFlipButton(botRen, fontSmall, th, btnSndSubBack, "Back", false);
+                    drawFlipButton(botRen, fontSmall, th, btnSndSubSearch, "Search", true, true, orange);
+                    bool hasR = !soundResults.empty();
+                    drawFlipButton(botRen, fontSmall, th, btnSndSubTest, "Test (A)", false, hasR);
+                    drawFlipButton(botRen, fontSmall, th, btnSndSubImport, "Import -> " + getTrackName(soundTrackSel), hasR, hasR, green);
+                    drawFlipButton(botRen, fontSmall, th, btnSndSubUp, "Up", false, hasR);
+                    drawFlipButton(botRen, fontSmall, th, btnSndSubDn, "Down", false, hasR);
+
+                    if (soundResults.empty()) {
+                        SDL_Rect eCard{ 24, 130, 592, 170 };
+                        SDL_SetRenderDrawColor(botRen, th.cardBg.r, th.cardBg.g, th.cardBg.b, 255);
+                        SDL_RenderFillRect(botRen, &eCard);
+                        drawThickBorder(botRen, eCard, th.border, 2);
+                        drawText(botRen, fontMed, fsStatusMsg.empty() ? "Tap Search to find CC0 sounds" : fsStatusMsg, 44, 168, orange);
+                        drawText(botRen, fontSmall, "Query: \"" + fsLastQuery + "\"  |  Max: " + std::to_string(getSelectedTrackMaxSec()) + "s", 44, 212, th.ink);
+                        drawText(botRen, fontSmall, "Powered by Freesound CC0 via " + galleryCfg.serverUrl, 44, 246, th.muted);
+                    } else {
+                        for (int r = 0; r < 5; ++r) {
+                            int idx = fsScroll + r;
+                            if (idx >= (int)soundResults.size()) break;
+                            const SoundSearchItem& si = soundResults[idx];
+                            bool sel = (idx == fsSel);
+                            SDL_Rect rowR{ 16, 62 + r * 72, 608, 64 };
+                            SDL_Color rBg = sel ? th.cardSelBg : th.cardBg;
+                            SDL_SetRenderDrawColor(botRen, rBg.r, rBg.g, rBg.b, 255);
+                            SDL_RenderFillRect(botRen, &rowR);
+                            SDL_Rect stripe{ rowR.x, rowR.y, 6, rowR.h };
+                            SDL_SetRenderDrawColor(botRen, sel ? orange.r : galleryBlue.r, sel ? orange.g : galleryBlue.g, sel ? orange.b : galleryBlue.b, 255);
+                            SDL_RenderFillRect(botRen, &stripe);
+                            drawThickBorder(botRen, rowR, sel ? orange : th.border, sel ? 3 : 2);
+                            drawText(botRen, fontMed, si.name, rowR.x + 16, rowR.y + 10, th.ink);
+                            drawText(botRen, fontSmall, si.durationStr + "s  |  by " + si.user + " (CC0)", rowR.x + 16, rowR.y + 38, th.muted);
+                        }
+                    }
+                    drawText(botRen, fontSmall, "Freesound CC0: \"" + fsLastQuery + "\"  |  A / Test: Preview  |  Import to load", 16, 448, th.muted);
+                } else {
+                    // Main Sound Studio view (soundView == 0): 1 BGM + 8 SE slots (SE1..SE8)
+                    SDL_Color seCols[MAX_SE_SLOTS] = {
+                        orange, galleryBlue, green,
+                        {156, 72, 224, 255}, {228, 60, 140, 255}, {18, 168, 176, 255},
+                        {218, 160, 12, 255}, {224, 48, 52, 255}
+                    };
+                    drawFlipButton(botRen, fontSmall, th, btnSndBack, "Back", false);
+                    drawFlipButton(botRen, fontSmall, th, btnSndPlay, playing ? "Stop" : "Play", playing, true, green);
+                    std::string bgmLbl = "BGM" + (proj.bgm.samples.empty() ? std::string("") : (" " + formatDuration(proj.bgm.samples.size())));
+                    drawFlipButton(botRen, fontSmall, th, btnSndBgm, bgmLbl, soundTrackSel == 0, true,
+                                   proj.bgm.samples.empty() ? orange : green);
+                    drawText(botRen, fontSmall, "Sound Studio  (1 BGM + 8 SE)", 318, 14, th.muted);
+
+                    for (int i = 0; i < MAX_SE_SLOTS; ++i) {
+                        bool hasS = !proj.se[i].samples.empty();
+                        bool isSel = (soundTrackSel == i + 1);
+                        std::string lbl = "SE" + std::to_string(i + 1) + (hasS ? "*" : "");
+                        drawFlipButton(botRen, fontSmall, th, btnSndSeTabs[i], lbl, isSel || hasS, true,
+                                       isSel ? orange : seCols[i]);
+                    }
+
+                    // Active Track Card
+                    SDL_Rect trCard{ 12, 80, 616, 166 };
+                    SDL_SetRenderDrawColor(botRen, th.cardBg.r, th.cardBg.g, th.cardBg.b, 255);
+                    SDL_RenderFillRect(botRen, &trCard);
+                    drawThickBorder(botRen, trCard, audio.recording ? recRed : th.border, 2);
+
+                    const auto& curSmp = getSelectedTrack().samples;
+                    std::string trHdr = getTrackName(soundTrackSel) + (soundTrackSel == 0 ? " - Background Music (max 60s)" : " - Sound Effect (max 3s)");
+                    drawText(botRen, fontMed, trHdr, 22, 88, th.ink);
+                    std::string trStat = audio.recording
+                        ? ("REC: " + formatDuration(audio.recSamples.size()))
+                        : (curSmp.empty() ? "Empty" : (formatDuration(curSmp.size()) + "  (~" + std::to_string((curSmp.size() + 1) / 2048 + 1) + " KB)"));
+                    drawText(botRen, fontSmall, trStat, 460, 90, audio.recording ? recRed : th.muted);
+
+                    // Waveform / Live Mic VU bar
+                    SDL_Rect wfBox{ 22, 116, 596, 56 };
+                    SDL_SetRenderDrawColor(botRen, th.deskBg.r, th.deskBg.g, th.deskBg.b, 255);
+                    SDL_RenderFillRect(botRen, &wfBox);
+                    drawThickBorder(botRen, wfBox, audio.recording ? recRed : th.border, 2);
+                    if (audio.recording) {
+                        int fillW = (int)std::round((double)audio.recLevel * (wfBox.w - 8));
+                        SDL_Rect vu{ wfBox.x + 4, wfBox.y + 10, std::max(4, fillW), wfBox.h - 20 };
+                        SDL_SetRenderDrawColor(botRen, recRed.r, recRed.g, recRed.b, 255);
+                        SDL_RenderFillRect(botRen, &vu);
+                        drawTextCentered(botRen, fontMed, "RECORDING MIC... " + formatDuration(audio.recSamples.size()), wfBox, th.ink);
+                    } else if (!curSmp.empty()) {
+                        int midY = wfBox.y + wfBox.h / 2;
+                        SDL_Color wfCol = (soundTrackSel == 0) ? orange : seCols[std::clamp(soundTrackSel - 1, 0, MAX_SE_SLOTS - 1)];
+                        SDL_SetRenderDrawColor(botRen, wfCol.r, wfCol.g, wfCol.b, 255);
+                        int cols = wfBox.w - 8;
+                        for (int x = 0; x < cols; ++x) {
+                            size_t s0 = (size_t)x * curSmp.size() / (size_t)cols;
+                            size_t s1 = std::min(curSmp.size(), (size_t)(x + 1) * curSmp.size() / (size_t)cols + 1);
+                            int pk = 0;
+                            for (size_t si = s0; si < s1; si += std::max<size_t>(1, (s1 - s0) / 16)) {
+                                int a = curSmp[si] < 0 ? -curSmp[si] : curSmp[si];
+                                if (a > pk) pk = a;
+                            }
+                            int h = (pk * (wfBox.h / 2 - 4)) / 32768;
+                            if (h < 1) h = 1;
+                            SDL_RenderDrawLine(botRen, wfBox.x + 4 + x, midY - h, wfBox.x + 4 + x, midY + h);
+                        }
+                    } else {
+                        drawTextCentered(botRen, fontSmall, "Tap Rec Mic, SD .wav, or Freesound to add audio", wfBox, th.muted);
+                    }
+
+                    drawFlipButton(botRen, fontSmall, th, btnSndRec, audio.recording ? "Stop Rec" : "Rec Mic", true, true, audio.recording ? recRed : orange);
+                    drawFlipButton(botRen, fontSmall, th, btnSndTest, "Test", false, !curSmp.empty() && !audio.recording);
+                    drawFlipButton(botRen, fontSmall, th, btnSndWav, "SD .wav", false, !audio.recording);
+                    drawFlipButton(botRen, fontSmall, th, btnSndFreesound, "Freesound", true, !audio.recording, galleryBlue);
+                    drawFlipButton(botRen, fontSmall, th, btnSndClear, "Clear", false, !curSmp.empty() && !audio.recording);
+
+                    // Frame SE Trigger Card (SE1..SE8)
+                    SDL_Rect pinCard{ 12, 254, 616, 192 };
+                    SDL_SetRenderDrawColor(botRen, th.cardBg.r, th.cardBg.g, th.cardBg.b, 255);
+                    SDL_RenderFillRect(botRen, &pinCard);
+                    drawThickBorder(botRen, pinCard, th.border, 2);
+
+                    drawText(botRen, fontMed, "Frame:", 22, 272, th.ink);
+                    drawFlipButton(botRen, fontMed, th, btnSndFrPrev, "<", false);
+                    std::ostringstream sf;
+                    sf << (curFrame + 1) << " / " << proj.frames.size();
+                    drawFlipButton(botRen, fontSmall, th, rectSndFrInfo, sf.str(), false);
+                    drawFlipButton(botRen, fontMed, th, btnSndFrNext, ">", false);
+                    drawText(botRen, fontTiny, "Tap SE1-SE8 below (or during Play to stamp live!)", 280, 274, th.muted);
+
+                    proj.syncSeMask();
+                    uint8_t curMask = (curFrame >= 0 && curFrame < (int)proj.frameSeMask.size()) ? proj.frameSeMask[curFrame] : 0;
+                    for (int k = 0; k < MAX_SE_SLOTS; ++k) {
+                        bool pinned = (curMask & (1u << k)) != 0;
+                        std::string pl = (pinned ? "[x]S" : "S") + std::to_string(k + 1);
+                        drawFlipButton(botRen, fontSmall, th, btnSndPin[k], pl, pinned, true, seCols[k]);
+                    }
+
+                    // 8-lane mini SE timeline across all frames
+                    SDL_Rect tlBox{ 22, 354, 596, 82 };
+                    SDL_SetRenderDrawColor(botRen, th.deskBg.r, th.deskBg.g, th.deskBg.b, 255);
+                    SDL_RenderFillRect(botRen, &tlBox);
+                    drawThickBorder(botRen, tlBox, th.border, 1);
+                    int nFr = std::max(1, (int)proj.frames.size());
+                    for (int fi = 0; fi < nFr; ++fi) {
+                        int fx = tlBox.x + 4 + (fi * (tlBox.w - 8)) / nFr;
+                        int fw = std::max(3, (tlBox.w - 8) / nFr - 1);
+                        if (fi == curFrame) {
+                            SDL_Rect curR{ fx, tlBox.y + 2, fw, tlBox.h - 4 };
+                            SDL_SetRenderDrawColor(botRen, 255, 224, 128, 255);
+                            SDL_RenderFillRect(botRen, &curR);
+                        }
+                        uint8_t m = proj.frameSeMask[fi];
+                        for (int k = 0; k < MAX_SE_SLOTS; ++k) {
+                            if (m & (1u << k)) {
+                                SDL_Rect dot{ fx, tlBox.y + 5 + k * 9, std::max(3, fw), 7 };
+                                SDL_SetRenderDrawColor(botRen, seCols[k].r, seCols[k].g, seCols[k].b, 255);
+                                SDL_RenderFillRect(botRen, &dot);
+                            }
+                        }
+                    }
+                    drawText(botRen, fontTiny, "BGM plays in background  |  SE1-SE8 trigger on pinned frames  |  A: Play/Stop  B: Back", 16, 452, th.muted);
+                }
             } else if (inOnlineSetup) {
                 drawFlipButton(botRen, fontMed, th, btnGalBack, "Back", false);
                 drawText(botRen, fontBig, "Online Gallery Setup", 124, 17, th.ink);
@@ -3289,19 +4709,28 @@ int main(int, char**) {
                 }
                 drawText(botRen, fontSmall, "Tap item to preview on top screen, tap again or Open to load", 20, 448, th.muted);
             } else {
-                // Top bar
+                // Top bar (3 clean icon groups with vertical dividers)
                 drawFlipButton(botRen, fontSmall, th, btnModePaint, "Paint", !proj.modeAnim);
                 drawFlipButton(botRen, fontSmall, th, btnModeAnim, "Anim", proj.modeAnim);
-                drawFlipButton(botRen, fontSmall, th, btnPaper, proj.paperDark ? "Blk" : "Wht", false);
-                drawFlipButton(botRen, fontSmall, th, btnOnionOrGrid,
-                               proj.modeAnim ? "Onion" : "Grid",
-                               proj.modeAnim ? onionSkin : showGrid, true, green);
-                drawFlipButton(botRen, fontSmall, th, btnClear, "Clr", false);
-                drawFlipButton(botRen, fontSmall, th, btnNew, "New", false);
-                drawFlipButton(botRen, fontSmall, th, btnLoad, "Load", false);
-                drawFlipButton(botRen, fontSmall, th, btnSave, "Save", false);
-                drawFlipButton(botRen, fontSmall, th, btnExp, "Exp", inExportMenu);
-                drawFlipButton(botRen, fontSmall, th, btnOnline, "Online", true, true, galleryBlue);
+                drawTopIconButton(botRen, fontSmall, th, btnPaper, 0, false, orange, proj.paperDark);
+                drawTopIconButton(botRen, fontSmall, th, btnOnionOrGrid,
+                                  proj.modeAnim ? 1 : 2,
+                                  proj.modeAnim ? onionSkin : showGrid, green);
+
+                SDL_SetRenderDrawColor(botRen, th.btnDisBrd.r, th.btnDisBrd.g, th.btnDisBrd.b, 255);
+                SDL_Rect div1{ 201, 10, 2, 26 };
+                SDL_Rect div2{ 413, 10, 2, 26 };
+                SDL_RenderFillRect(botRen, &div1);
+                SDL_RenderFillRect(botRen, &div2);
+
+                drawTopIconButton(botRen, fontSmall, th, btnClear, 3, false);
+                drawTopIconButton(botRen, fontSmall, th, btnNew, 4, false);
+                drawTopIconButton(botRen, fontSmall, th, btnLoad, 5, false);
+                drawTopIconButton(botRen, fontSmall, th, btnSave, 6, false);
+                drawTopIconButton(botRen, fontSmall, th, btnExp, 7, inExportMenu);
+
+                drawTopIconButton(botRen, fontSmall, th, btnSound, 8, proj.hasAudio(), green);
+                drawTopIconButton(botRen, fontSmall, th, btnOnline, 9, true, galleryBlue);
                 drawThemeButton(botRen, th, btnTheme);
 
                 // Left rail: Tools & Undo/Redo with crisp pixel icons
@@ -3501,6 +4930,73 @@ int main(int, char**) {
                 }
             }
 
+            if (confirmAction != CONFIRM_NONE) {
+                SDL_SetRenderDrawBlendMode(botRen, SDL_BLENDMODE_BLEND);
+                SDL_Rect dim{ 0, 0, UI_W, UI_H };
+                SDL_SetRenderDrawColor(botRen, 12, 13, 18, 175);
+                SDL_RenderFillRect(botRen, &dim);
+                SDL_SetRenderDrawBlendMode(botRen, SDL_BLENDMODE_NONE);
+
+                const SDL_Rect dlgR{ 74, 122, 492, 236 };
+                const SDL_Rect btnConfCancel{ 102, 294, 206, 46 };
+                const SDL_Rect btnConfYes{ 332, 294, 206, 46 };
+                SDL_Color dangerRed{ 228, 38, 46, 255 };
+
+                SDL_Rect dSh{ dlgR.x + 5, dlgR.y + 5, dlgR.w, dlgR.h };
+                SDL_SetRenderDrawColor(botRen, darkEdge.r, darkEdge.g, darkEdge.b, 255);
+                SDL_RenderFillRect(botRen, &dSh);
+                SDL_SetRenderDrawColor(botRen, th.cardBg.r, th.cardBg.g, th.cardBg.b, 255);
+                SDL_RenderFillRect(botRen, &dlgR);
+                drawThickBorder(botRen, dlgR, dangerRed, 3);
+
+                SDL_Rect dHdr{ dlgR.x, dlgR.y, dlgR.w, 48 };
+                SDL_SetRenderDrawColor(botRen, dangerRed.r, dangerRed.g, dangerRed.b, 255);
+                SDL_RenderFillRect(botRen, &dHdr);
+                SDL_Rect dHdrLine{ dlgR.x, dlgR.y + 46, dlgR.w, 2 };
+                SDL_SetRenderDrawColor(botRen, darkEdge.r, darkEdge.g, darkEdge.b, 255);
+                SDL_RenderFillRect(botRen, &dHdrLine);
+
+                std::string cTitle = "Are you sure?";
+                std::string cLine1;
+                std::string cLine2;
+                std::string cYesLbl = "Yes (A)";
+                if (confirmAction == CONFIRM_CLEAR_FRAME) {
+                    cTitle = "Clear Current Frame?";
+                    cLine1 = "All strokes on Frame " + std::to_string(curFrame + 1) + " will be erased.";
+                    cLine2 = "Auto-backup saved to backup_before_clear.flp (L1 = Undo).";
+                    cYesLbl = "Yes, Clear (A)";
+                } else if (confirmAction == CONFIRM_NEW_PROJECT) {
+                    cTitle = "Start New Blank Canvas?";
+                    cLine1 = "Replaces current drawing with a fresh blank canvas.";
+                    cLine2 = "Current work is auto-backed up to backup_before_clear.flp.";
+                    cYesLbl = "Yes, New (A)";
+                } else if (confirmAction == CONFIRM_DEL_FRAME) {
+                    cTitle = (proj.frames.size() <= 1) ? "Clear Only Frame?" : ("Delete Frame " + std::to_string(curFrame + 1) + "?");
+                    cLine1 = (proj.frames.size() <= 1) ? "This will clear your only frame." : "This frame will be removed from the animation.";
+                    cLine2 = "Auto-backup saved to backup_before_clear.flp first.";
+                    cYesLbl = "Yes, Delete (A)";
+                } else if (confirmAction == CONFIRM_GAL_DELETE) {
+                    cTitle = "Delete Saved File?";
+                    cLine1 = (!galleryItems.empty() && gallerySel < (int)galleryItems.size()) ? galleryItems[gallerySel].filename : "Selected file";
+                    cLine2 = "This permanently deletes the .flp file from your SD card.";
+                    cYesLbl = "Yes, Delete (A)";
+                } else if (confirmAction == CONFIRM_ONLINE_DELETE) {
+                    cTitle = "Delete from Online Gallery?";
+                    cLine1 = (!onlinePosts.empty() && onlineSel < (int)onlinePosts.size())
+                        ? ("#" + std::to_string(onlinePosts[onlineSel].id) + " \"" + onlinePosts[onlineSel].title + "\"")
+                        : "Selected post";
+                    cLine2 = "This permanently removes your post from the public gallery.";
+                    cYesLbl = "Yes, Delete (A)";
+                }
+
+                drawText(botRen, fontBig, cTitle, dlgR.x + 18, dlgR.y + 11, white);
+                drawText(botRen, fontMed, cLine1, dlgR.x + 20, dlgR.y + 72, th.ink);
+                drawText(botRen, fontSmall, cLine2, dlgR.x + 20, dlgR.y + 106, th.muted);
+
+                drawFlipButton(botRen, fontMed, th, btnConfCancel, "Cancel (B)", false);
+                drawFlipButton(botRen, fontMed, th, btnConfYes, cYesLbl, true, true, dangerRed);
+            }
+
             SDL_RenderPresent(botRen);
         }
 
@@ -3508,6 +5004,7 @@ int main(int, char**) {
     }
 
     // Auto-save current work on clean exit so nothing is ever lost
+    audio.shutdown();
     saveProjectFile(AUTOSAVE_PATH, proj);
 
     if (wheelTex) SDL_DestroyTexture(wheelTex);

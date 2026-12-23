@@ -8,8 +8,9 @@ rgds-flipnote
 sysroot/
 font.ttf
 
-# Local user drawings, exports, Gallery config, and private server files
+# Local user drawings, sounds, exports, Gallery config, and private server files
 projects/
+sounds/
 exports/
 gallery.conf
 *.conf

@@ -10,8 +10,8 @@ A lightweight, native C++/SDL2 **flipbook paint & frame-by-frame animation app**
 
 ## Features
 
-- **Dual-Screen Ergonomics:**
-  - **Bottom touch screen:** crisp `256×192` pixel canvas scaled 2× (`512×384`) surrounded by thumb/stylus-friendly tool rails.
+- **Dual-Screen Ergonomics & Clean Icon Top Bar:**
+  - **Bottom touch screen:** crisp `256×192` pixel canvas scaled 2× (`512×384`) surrounded by thumb/stylus-friendly tool rails and a clean 3-group pixel-icon top bar (`Paint | Anim | Paper | Onion/Grid` · `Clear | New | Load | Save | Export` · `Sound Studio ♪ | Online Gallery | Dark Mode`).
   - **Top screen:** clean live preview & animation playback theatre (no onion-skin clutter), timeline progress bar, and gallery preview when loading projects.
 - **Two Seamless Modes:**
   - **Paint Mode:** single-frame drawing with optional `16 px` grid, horizontal/vertical flip (`Flip H` / `Flip V`), and one-tap **Animate →** button to turn your drawing into Frame 1 of an animation.
@@ -21,13 +21,23 @@ A lightweight, native C++/SDL2 **flipbook paint & frame-by-frame animation app**
   - **4 always-visible Recently Used colors** on the right rail (starting with the 4 classic Flipnote inks: Black/White, Red, Blue, Green) + an **expandable Color Picker menu** right beside them featuring a live **HSV Color Wheel**, **Brightness slider**, 4 default quick-picks, and **8 user-customizable slots** (saved in `gallery.conf`, full custom colors embedded in `.flp` v2, PNG, and GIF exports).
   - **4 brush sizes** (`1 / 3 / 7 / 13 px`) and **4 live dithering patterns:** Solid, 50% Checkerboard, 25% Dots, and Diagonal Stripes — all working with **Pen, Line, Rect, and Flood Fill**!
   - **24-step Undo / Redo** stack.
+- **Sound Studio (`1 × BGM` + `8 × SE1–SE8` — New in v1.3!):**
+  - Tap the **♪ note icon** in the top bar to add audio directly to your Flipnotes:
+    - **1 BGM track** (background music, up to **60 s**) + **8 color-coded Sound Effect slots (`SE1`–`SE8`**, up to **3 s** each) pinned per frame or tapped live during playback, visualized on an 8-lane mini timeline.
+    - **3 Audio Sources:**
+      1. **Built-in Microphone (`Rec Mic`)** with live VU meter, automatic DC-offset removal, and auto-gain normalization.
+      2. **Local `.wav` Import (`Load WAV`)** from `/data/store/apps/rgds-flipnote/sounds/` (auto-resampled to 8 kHz mono).
+      3. **Freesound CC0 Browser (`Freesound`)** right on the console — search free CC0 sounds via the touch keyboard, press **`A`** (or tap **`Test (A)`**) to preview, and import in one tap without a PC!
+    - **Embedded `.flp` v3 Audio:** compact 4-bit **IMA ADPCM** (`~4 KB/s`, backward-compatible with v1/v2) — plays both on your RG DS Plus and directly in the browser on `https://flipnote.apo.co.pl` via Web Audio API.
 - **RGDS Flipnote Gallery (Online Sharing — `https://flipnote.apo.co.pl`):**
-  - Tap **`Online`** right in the top bar to connect automatically to `https://flipnote.apo.co.pl` and browse community Flipnotes (**New**, **Top ★**, **Mine**) with **live top-screen animation playback**!
-  - Press **`A`** (or double-tap) on any Flipnote to open the quick action menu: **Save `.flp`** (keeps your current canvas), **Remix** (clears canvas and loads the Flipnote straight into the editor), or **★ Star / Unstar** (max 1 star per Flipnote, toggleable).
-  - Includes one-tap **Upload**, **Report**, **Dark Mode** toggle (moon/sun icon), and built-in **Touch On-Screen Keyboard** to enter titles, nickname, and custom server URL (`gallery.conf`).
-  - Web gallery (`https://flipnote.apo.co.pl`) lets anyone watch animations live, download multi-frame animations as animated **GIF** (and single-frame drawings as **PNG**), or grab the raw `.flp`.
+  - Tap the **Online** button in the top bar to connect automatically to `https://flipnote.apo.co.pl` and browse community Flipnotes (**New**, **Top ★**, **Mine**) with **live top-screen animation & audio playback**!
+  - Press **`A`** (or double-tap) on any Flipnote to open the quick action menu: **Save `.flp`** (keeps your current canvas), **Remix** (backs up your current canvas, then loads the Flipnote straight into the editor), or **★ Star / Unstar** (max 1 star per Flipnote, toggleable).
+  - Supports full **99-frame animations with audio** (up to 10 MB uploads), one-tap **Upload**, **Report**, **Dark Mode** toggle (moon/sun icon), and built-in **Touch On-Screen Keyboard**.
+  - **How to change your nickname:** open **Online → Setup → Name**, type your nickname on the touch keyboard, and press **OK** (saved in `gallery.conf`).
+  - Web gallery (`https://flipnote.apo.co.pl`) lets anyone watch animations with sound, download multi-frame animations as animated **GIF** (and single-frame drawings as **PNG**), or grab the raw `.flp`.
   - Uses stock BananaOS `/usr/bin/curl` (full HTTPS/TLS support, zero extra library dependencies).
-- **Save, Gallery & Multi-Format Export (`Exp`):**
+- **Save, Safety Backups & Multi-Format Export (`Exp`):**
+  - Confirmation prompts (`Cancel (B)` / `Yes (A)`) before destructive actions (**Clear**, **New**, **Delete** frame/project/online post) + automatic safety backup to `projects/backup_before_clear.flp` before clearing or replacing a non-empty canvas.
   - Compact RLE-compressed `.flp` project format saved to `/data/store/apps/rgds-flipnote/projects/` with built-in **Load** gallery + top-screen preview.
   - Dedicated **`Exp`** menu exporting straight to `/data/screenshots/` in 4 formats (all dependency-free):
     - **PNG Image (`512×384`)** — lossless 4-bit indexed PNG (~98 KB)
@@ -59,7 +69,8 @@ A lightweight, native C++/SDL2 **flipbook paint & frame-by-frame animation app**
 | **L1 / R1** | Undo / Redo |
 | **Y** | Quick toggle **Pen ↔ Eraser** |
 | **X** | Toggle **Onion Skin** (Anim) or **16 px Grid** (Paint) |
-| **A** | Play / Pause animation (Anim) or Open in Gallery |
+| **A** | Play / Pause animation (Anim), Open/Action menu (Gallery/Online), or **Preview sound** (Freesound / WAV) |
+| **B** | Back / Cancel / Stop preview |
 | **D-Pad (while Playing)** | Change playback speed (`1` – `15 FPS`) live |
 | **D-Pad Left / Right** | Previous / Next frame (Anim) or cycle color (Paint) |
 | **D-Pad Up / Down** | Increase / Decrease brush size (or scroll Gallery) |
